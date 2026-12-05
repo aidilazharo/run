@@ -21,6 +21,7 @@ FINAL_RECORDED=0
 REPORT_RC=0
 HAVE_LOCK=0
 SKIPPED=0
+SESSION_ERRORS=()
 launch_log(){
   local line
   line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') [ATGV launcher] $*"
@@ -52,7 +53,46 @@ save_error(){
   if ! { printf 'Repository: aidilazharo/%s\nPhase: %s\nExit: %s\nSource: %s\n' "$project" "$phase" "$code" "$source"; tail -c "+$((offset+1))" -- "$LAUNCH_LOG"; } > "$out"; then
     rm -f -- "$out"; return 1
   fi
+  SESSION_ERRORS+=("$out")
   printf 'Error log: %s\n' "$out"
+}
+# A separate per-execution report groups only this run's recorded errors.
+# The original per-project records remain the durable GitHub issue queue.
+render_sectioned_log(){
+  local section project file found
+  printf 'Server error report (current execution only)\n' || return 1
+  for file in "${SESSION_ERRORS[@]}"; do
+    [[ "${file##*/}" == error-run--* ]] || continue
+    printf '\nLauncher error (aidilazharo/run):\n' || return 1
+    sed 's/^/  /' -- "$file" || return 1
+  done
+  for section in Extension Library Schoolday Esports Phd; do
+    case "$section" in
+      Extension) project=aiatech-assist ;;
+      Library) project=tech-stacks-skills ;;
+      Schoolday) project=schoolday ;;
+      Esports) project=esports ;;
+      Phd) project=phd ;;
+    esac
+    printf '\n#%s\n' "$section" || return 1
+    found=0
+    for file in "${SESSION_ERRORS[@]}"; do
+      [[ "${file##*/}" == "error-$project--"* ]] || continue
+      found=1
+      # Indent diagnostic lines so they cannot mimic section delimiters.
+      sed 's/^/  /' -- "$file" || return 1
+      printf '\n' || return 1
+    done
+    if (( ! found )); then printf 'No error captured in this execution.\n' || return 1; fi
+  done
+  printf '\n##END##\n'
+}
+write_sectioned_log(){
+  local out
+  (( ${#SESSION_ERRORS[@]} > 0 )) || return 0
+  out=$(mktemp "$LOGROOT/run-errors-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log") || return 1
+  if ! render_sectioned_log > "$out"; then rm -f -- "$out"; return 1; fi
+  printf 'Sectioned error log: %s\n' "$out"
 }
 report_once(){
   python3 - "$1" <<'REPORT_ERROR'
@@ -189,6 +229,9 @@ finish(){
         return "$rc"
       fi
     fi
+    if ! write_sectioned_log; then
+      printf 'Could not write sectioned error log; individual error records retained.\n' >&2
+    fi
     if (( HAVE_LOCK && ! SKIPPED )); then prune_success || true; fi
     rm -f -- "$LAUNCH_LOG" || true
     LAUNCH_LOG=''
@@ -288,7 +331,7 @@ launch_log "Started mode: ${1:-scheduled}"
 launch_log "Capturing diagnostics; only failures produce persistent logs."
 case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
 [[ $# -le 1 ]] || fail 'Unexpected arguments.'
-for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
+for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
 export npm_config_logs_max=0 NPM_CONFIG_LOGS_MAX=0
 [[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory under the server home."
