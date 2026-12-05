@@ -904,15 +904,25 @@ flock -u 7
 exec 7>&-
 # From 01:00 Malaysian time, unchanged published sources must reach the builder
 # until today's full regression suite has passed. Failed attempts do not count.
+# Weekend runs also require a verified same-version VSIX packaging checkpoint.
 if [[ -z "$LAUNCH_MODE" ]]; then
   released_pair="$BASE/.atgv-last-published-sources"
   daily_marker="$BASE/.atgv-last-full-test-day"
   [[ ! -L "$daily_marker" && ( ! -e "$daily_marker" || ( -f "$daily_marker" && -O "$daily_marker" ) ) ]] || fail 'Unsafe daily full-test checkpoint.'
-  local_clock=$(TZ=Asia/Kuala_Lumpur date '+%F %H') || fail 'Cannot determine Malaysian calendar date.'
-  read -r today hour <<< "$local_clock"
+  weekend_marker="$BASE/.atgv-last-weekend-vsix-day"
+  [[ ! -L "$weekend_marker" && ( ! -e "$weekend_marker" || ( -f "$weekend_marker" && -O "$weekend_marker" ) ) ]] || fail 'Unsafe weekend VSIX checkpoint.'
+  local_clock=$(TZ=Asia/Kuala_Lumpur date '+%F %H %u') || fail 'Cannot determine Malaysian calendar date.'
+  read -r today hour weekday <<< "$local_clock"
+  [[ "$weekday" =~ ^[1-7]$ ]] || fail 'Invalid Malaysian weekday.'
   [[ "$hour" =~ ^([01][0-9]|2[0-3])$ ]] || fail 'Invalid Malaysian clock.'
   daily_done=0
-  if [[ "$hour" == 00 ]] || [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then daily_done=1; fi
+  if [[ "$hour" == 00 ]]; then
+    daily_done=1
+  elif [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then
+    if [[ "$weekday" =~ ^[1-5]$ ]] || [[ -f "$weekend_marker" && "$(cat "$weekend_marker")" == "$today" ]]; then
+      daily_done=1
+    fi
+  fi
   [[ ! -L "$released_pair" && ( ! -e "$released_pair" || ( -f "$released_pair" && -O "$released_pair" ) ) ]] || fail 'Unsafe release checkpoint.'
   if [[ -f "$released_pair" ]]; then
     begin_stage tech-stacks-skills sync
@@ -922,12 +932,12 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     ACTIVE_SOURCE="$lib_revision"
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
       if (( daily_done )); then
-        launch_log 'ATGV Extension and Library: NO NEW CODE; before 01:00 MYT or daily full tests already passed. No build or full tests started.'
+        launch_log 'ATGV Extension and Library: NO NEW CODE; before 01:00 MYT or daily tests and required weekend packaging complete. No build or full tests started.'
         run_other_projects run
         FINAL_RECORDED=1
         exit "$project_rc"
       fi
-      launch_log "ATGV Extension and Library: unchanged sources; full tests required for $today (01:00 MYT schedule, retry until pass)."
+      launch_log "ATGV Extension and Library: unchanged sources; daily tests or weekend VSIX packaging still due for $today."
     fi
   fi
 fi
