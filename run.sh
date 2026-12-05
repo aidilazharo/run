@@ -905,11 +905,35 @@ if [[ -e "$legacy_checkout" || -L "$legacy_checkout" ]]; then
     launch_log 'Removed obsolete untracked scripts/run.sh'
   fi
 fi
-[[ -z "$(git -C "$REPO" status --porcelain --untracked-files=normal)" ]] || fail 'Extension checkout is dirty; preserve local changes and resolve before running.'
+# Recover only the dedicated server checkout while both launcher locks are held.
+# Never overwrite local commits, discard changes, or apply a stash to a build.
+[[ "$(git -C "$REPO" symbolic-ref --quiet --short HEAD)" == main ]] || fail 'Extension checkout must remain on main.'
+git -C "$REPO" merge-base --is-ancestor HEAD "$revision" || fail 'Extension checkout has local commits or diverged; refusing automatic overwrite.'
+for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD REBASE_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
+  operation_path=$(git -C "$REPO" rev-parse --path-format=absolute --git-path "$operation") || fail 'Cannot inspect Git operation state.'
+  [[ ! -e "$operation_path" && ! -L "$operation_path" ]] || fail 'Extension checkout has an unfinished Git operation; manual recovery required.'
+done
+checkout_status=$(git -C "$REPO" status --porcelain --untracked-files=normal --ignore-submodules=none) || fail 'Cannot inspect extension checkout status.'
+if [[ -n "$checkout_status" ]]; then
+  original_head=$(git -C "$REPO" rev-parse --verify HEAD) || fail 'Cannot resolve recovery base.'
+  previous_stash=$(git -C "$REPO" rev-parse --verify -q refs/stash || true)
+  launch_log 'Extension checkout is dirty; preserving local changes before synchronization.'
+  git -C "$REPO" -c user.name='ATGV Server Recovery' -c user.email='atgv-recovery@localhost' stash push --include-untracked --message "ATGV server recovery $(date -u +%Y%m%dT%H%M%SZ) $original_head" 2>&1 | log_stream || fail 'Cannot stash extension changes safely; inspect checkout and stash.'
+  recovery_sha=$(git -C "$REPO" rev-parse --verify refs/stash) || fail 'Recovery stash missing; refusing to synchronize.'
+  [[ "$recovery_sha" =~ ^[a-f0-9]{40}$ && "$recovery_sha" != "$previous_stash" ]] || fail 'Recovery did not create a new stash.'
+  [[ "$(git -C "$REPO" rev-parse --verify "$recovery_sha^1")" == "$original_head" ]] || fail 'Recovery stash base mismatch.'
+  recovery_ref="refs/atgv/recovery/$recovery_sha"
+  git -C "$REPO" update-ref "$recovery_ref" "$recovery_sha" || fail 'Cannot pin recovery stash; original stash retained.'
+  launch_log "Local changes preserved in $recovery_ref; not reapplied or pushed."
+  checkout_status=$(git -C "$REPO" status --porcelain --untracked-files=normal --ignore-submodules=none) || fail 'Cannot verify recovered checkout.'
+  [[ -z "$checkout_status" ]] || fail 'Extension checkout remains dirty after recovery; refusing to build.'
+fi
 if [[ "$(git -C "$REPO" rev-parse HEAD)" != "$revision" ]]; then
   project_git -C "$REPO" merge --ff-only --no-overwrite-ignore "$revision" 2>&1 | log_stream || fail 'Cannot fast-forward extension checkout.'
 fi
 [[ "$(git -C "$REPO" rev-parse HEAD)" == "$revision" ]] || fail 'Extension checkout does not match pinned main.'
+checkout_status=$(git -C "$REPO" status --porcelain --untracked-files=normal --ignore-submodules=none) || fail 'Cannot verify synchronized checkout status.'
+[[ -z "$checkout_status" ]] || fail 'Extension checkout changed during synchronization; refusing to build.'
 [[ -d "$REPO/scripts" && ! -L "$REPO/scripts" && -f "$TARGET" && ! -L "$TARGET" && -O "$TARGET" ]] || fail 'Unsafe tracked runner.'
 [[ "$(git -C "$REPO" hash-object --no-filters -- "$TARGET")" == "$runner_blob" ]] || fail 'Tracked runner differs from trusted main.'
 bash -n "$TARGET" || fail 'Tracked runner syntax validation failed.'
