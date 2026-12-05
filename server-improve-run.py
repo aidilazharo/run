@@ -36,6 +36,7 @@ SIGNALS = {
     'local-permission': r'permission denied|EACCES',
     'missing-file': r'ENOENT|no such file or directory',
     'memory-pressure': r'out of memory|heap limit|oom-kill|no swap configured',
+    'tool-environment': r'No module named pip|ensurepip is not available|externally-managed-environment|No space left on device|ENOSPC|npm ERR! code EAI_AGAIN',
     'lock-contention': r'already running; skipped|existing build running',
     'tool-missing': r'missing command:|required command missing:|command not found',
     'unsafe-path': r'unsafe (?:parent|nested folder|logs directory|credentials file|checkout)',
@@ -125,8 +126,8 @@ def approved_repairs(source, reports):
          b'timeout --kill-after=10s 300s git -c core.hooksPath=/dev/null -c core.fsmonitor=false',
          b'timeout --kill-after=10s 600s git -c core.hooksPath=/dev/null -c core.fsmonitor=false'),
         ('required-tool-preflight', 'missing-preflight-tool',
-         b'for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find; do',
-         b'for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find grep tee dirname cat rm env; do'),
+         b'for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do',
+         b'for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed tee dirname cat rm env; do'),
     ]
     for name, category, old, new in recipes:
         if category in categories and source.count(old) == 1:
@@ -218,7 +219,7 @@ def main():
             previous = json.loads(read_owned(target / 'status.json', 4096))
         except (OSError, RuntimeError, ValueError):
             previous = {}
-        if previous.get('status') in ('no_change', 'installed_verified_repair', 'candidate_syntax_pass_review_required', 'candidate_outside_auto_install_scope'):
+        if previous.get('status') in ('no_change', 'installed_verified_repair', 'pushed_verified_repair', 'candidate_syntax_pass_review_required', 'candidate_outside_auto_install_scope'):
             print('Review already exists:', target)
             return 0
         target = Path(tempfile.mkdtemp(prefix=target.name + '-retry-', dir=output))
@@ -296,7 +297,7 @@ def main():
             raise RuntimeError('Launcher changed during review')
         commit=commit_patch(repo,'run',revision,{'run.sh':candidate})
         push_patch(repo,'run',revision,commit)
-        record.update(status='installed_verified_repair', installed=False, repairs=variants[candidate], commit=commit)
+        record.update(status='pushed_verified_repair', installed=False, repairs=variants[candidate], commit=commit)
         atomic_write(target / 'status.json', (json.dumps(record, indent=2) + '\n').encode(), 0o600)
         print('Verified launcher repair pushed:', commit, '(next cron pull installs it)')
     else:
@@ -309,7 +310,7 @@ def main():
 # Current structured reports are private; Codex sees fixed diagnostic categories.
 PROJECTS={'esports','phd','schoolday'}
 ERROR_NAME=re.compile(r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--\d{8}T\d{6}Z-[A-Za-z0-9]+\.log')
-INFRA={'remote-authentication','invalid-gh-token','network-timeout','network-failure','local-permission','memory-pressure','lock-contention','tool-missing','unsafe-path','dirty-or-diverged','legacy-flat-checkout','invalid-origin'}
+INFRA={'remote-authentication','invalid-gh-token','network-timeout','network-failure','local-permission','memory-pressure','lock-contention','tool-missing','unsafe-path','dirty-or-diverged','legacy-flat-checkout','invalid-origin','tool-environment'}
 SYSTEM_PATH='/usr/local/bin:/usr/bin:/bin'
 MAX_PATCH=256*1024
 
@@ -440,8 +441,20 @@ def read_candidate(repo,source,proposal,name,user):
         if not item.startswith(b' M '): raise RuntimeError('Only unstaged tracked source modifications allowed')
         path=item[3:].decode()
         if path not in entries or not allowed_source(name,path): raise RuntimeError('Unsafe repair path')
-        # Read through non-root cat, and validate size/type in the trusted index.
-        data=command([*prefix(user,user.pw_dir),'/usr/bin/head','-c',str(MAX_PATCH+1),'--',str(proposal/path)])
+        # Read only regular files beneath the isolated checkout, with no symlink
+        # traversal even if the reviewer changes a path during collection.
+        reader = """import os,stat,sys
+parts=sys.argv[2].split('/')
+fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+for part in parts[:-1]:
+    child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+    os.close(fd);fd=child
+with os.fdopen(os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),'rb') as f:
+    st=os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_size>int(sys.argv[3]): sys.exit(1)
+    sys.stdout.buffer.write(f.read(int(sys.argv[3])+1))
+"""
+        data=command([*prefix(user,user.pw_dir),'/usr/bin/python3','-c',reader,str(proposal),path,str(MAX_PATCH)])
         if len(data)>MAX_PATCH: raise RuntimeError('Oversized repair')
         changes[path]=data
     return changes
