@@ -13,6 +13,12 @@ LOGROOT="$LAUNCH_HOME/logs"
 LAUNCH_LOG=''
 LAUNCH_MODE="${1:-}"
 tmp=''
+ACTIVE_REPO=run
+ACTIVE_PHASE=startup
+ACTIVE_SOURCE=unknown
+ACTIVE_OFFSET=0
+FINAL_RECORDED=0
+REPORT_RC=0
 launch_log(){
   local line
   line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') [ATGV launcher] $*"
@@ -20,10 +26,167 @@ launch_log(){
   if [[ -n "$LAUNCH_LOG" ]]; then printf '%s\n' "$line" >> "$LAUNCH_LOG"; fi
 }
 fail(){ launch_log "ERROR: $*" >&2; exit 1; }
+# One error file per failing repository/phase. The filename is controlled
+# metadata; the private diagnostic content never goes to GitHub.
+begin_stage(){
+  ACTIVE_REPO="$1"; ACTIVE_PHASE="$2"; ACTIVE_SOURCE="${3:-unknown}"
+  ACTIVE_OFFSET=$(stat -c %s "$LAUNCH_LOG") || ACTIVE_OFFSET=0
+}
+save_error(){
+  local project="$1" phase="$2" code="$3" source="$4" offset="${5:-0}" out
+  case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) project=run ;; esac
+  [[ "$phase" =~ ^[a-z][a-z-]{0,30}$ ]] || phase=process
+  [[ "$source" =~ ^[a-f0-9]{40}$ ]] || source=unknown
+  [[ "$code" =~ ^[1-9][0-9]{0,2}$ ]] || code=1
+  if (( code == 130 || code == 143 )); then return 0; fi
+  out=$(mktemp "$LOGROOT/error-$project--$phase--$code--$source--$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log") || return 1
+  if ! { printf 'Repository: aidilazharo/%s\nPhase: %s\nExit: %s\nSource: %s\n' "$project" "$phase" "$code" "$source"; tail -c "+$((offset+1))" -- "$LAUNCH_LOG"; } > "$out"; then
+    rm -f -- "$out"; return 1
+  fi
+  printf 'Error log: %s\n' "$out"
+}
+report_once(){
+  python3 - "$1" <<'REPORT_ERROR'
+import hashlib,json,os,re,stat,subprocess,sys
+from pathlib import Path
+p=Path(sys.argv[1])
+pattern=r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--\d{8}T\d{6}Z-[A-Za-z0-9]+\.log'
+try:
+    st=p.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid(): sys.exit(1)
+    match=re.fullmatch(pattern,p.name)
+    if not match: sys.exit(1)
+    project,phase,code,source=match.groups()
+    repo='aidilazharo/'+project
+    fingerprint=hashlib.sha256(('|'.join((repo,phase,code,source))).encode()).hexdigest()[:20]
+    title=project+' server '+phase+' failure ['+fingerprint+']'
+    marker='<!-- RUN-SERVER-ERROR-V1 '+fingerprint+' -->'
+    def gh(*args):
+        try:
+            r=subprocess.run(['gh',*args],capture_output=True,text=True,timeout=60)
+        except (OSError,subprocess.TimeoutExpired): sys.exit(1)
+        if r.returncode:
+            if re.search(r'(?i)HTTP\s*(?:401|403)\b|bad credentials|not logged into any GitHub hosts|not authenticated|authentication failed|GH_TOKEN environment variable|resource not accessible|permission denied',r.stderr): sys.exit(77)
+            sys.exit(1)
+        return r.stdout.strip()
+    # Read existing open issues before every creation/retry. No raw diagnostics,
+    # source snippets, server paths, BR data, or tokens are included in the body.
+    rows=json.loads(gh('issue','list','--repo',repo,'--state','open','--limit','1000','--json','number,title,body'))
+    number=next((r['number'] for r in rows if r.get('title')==title and str(r.get('body','')).startswith(marker+'\n') and type(r.get('number')) is int and r['number']>0),None)
+    if number:
+        url='https://github.com/'+repo+'/issues/'+str(number)
+    else:
+        body='\n'.join((marker,'Automated server failure report.',
+             'Repository: '+repo,'Phase: '+phase,'Exit code: '+code,'Source revision: '+source,
+             'Fingerprint: '+fingerprint,
+             'The full error log remains private on the server. Reproduce the failure before proposing or closing a fix.'))
+        url=gh('issue','create','--repo',repo,'--title',title,'--body',body)
+    if not re.fullmatch(r'https://github\.com/'+re.escape(repo)+r'/issues/[1-9]\d*',url): sys.exit(1)
+    print(url)
+except (OSError,ValueError,TypeError,KeyError,AttributeError): sys.exit(1)
+REPORT_ERROR
+}
+report_error(){
+  local file="$1" url rc=0 project
+  [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
+  project="${file##*/}"; project="${project#error-}"; project="${project%%--*}"
+  case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) return 1 ;; esac
+  # An acknowledged error can be deleted at the next normal session start.
+  if grep -Eq "^RUN_ERROR_ISSUE https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$" "$file"; then return 0; fi
+  url=$(report_once "$file") || rc=$?
+  if (( rc == 77 )); then
+    rc=0
+    # Only explicit GitHub authentication/permission errors enable dotenv.
+    url=$( (load_credentials >&2 && report_once "$file") ) || rc=$?
+  fi
+  if (( rc != 0 )) || [[ ! "$url" =~ ^https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$ ]]; then
+    printf 'GitHub issue submission deferred for %s; local error retained.\n' "$project" >&2
+    return 1
+  fi
+  printf 'RUN_ERROR_ISSUE %s\n' "$url" >> "$file" || return 1
+  printf 'GitHub error issue: %s\n' "$url"
+}
+process_error_reports(){
+  local file rc=0
+  shopt -s nullglob
+  for file in "$LOGROOT"/error-*.log; do
+    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || continue
+    if report_error "$file"; then
+      if [[ "${1:-}" == clear ]]; then rm -f -- "$file" || rc=1; fi
+    else rc=1
+    fi
+  done
+  shopt -u nullglob
+  return "$rc"
+}
+# Child build receipts carry authoritative repository attribution. On a
+# runner error with no valid receipt, attribute the orchestration failure
+# to the extension, not an unverified guess about library source.
+atgv_failure_context(){
+  python3 - "$LOGROOT" "$ACTIVE_SOURCE" <<'FAILURE_CONTEXT'
+import json,os,re,stat,sys
+from pathlib import Path
+root=Path(sys.argv[1]); fallback=sys.argv[2]
+rows=[]
+for p in root.glob('build-atgv-release-*.log.json'):
+    try:
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_size>65536: continue
+        d=json.loads(p.read_text())
+        if d.get('schema')!=1 or d.get('log')!=p.name[:-5] or type(d.get('exit')) is not int or d['exit'] in (0,3,130,143): continue
+        repo=d.get('repository',''); phase=d.get('phase',''); source=d.get('revision','')
+        if repo not in ('aidilazharo/aiatech-assist','aidilazharo/tech-stacks-skills') or not re.fullmatch(r'[a-z][a-z-]{0,30}',phase): continue
+        if d.get('revisionKind')!='source' or not re.fullmatch(r'[a-f0-9]{40}',source): source='unknown'
+        rows.append((st.st_mtime_ns,repo.split('/')[1],phase,source))
+    except (OSError,ValueError,AttributeError,TypeError): continue
+if rows: print(*max(rows)[1:])
+else: print('aiatech-assist','runner',fallback if re.fullmatch(r'[a-f0-9]{40}',fallback) else 'unknown')
+FAILURE_CONTEXT
+}
+# Remove only successful child logs/receipts. The failure log generated
+# above contains the full stage transcript; failed child diagnostics remain
+# private until the next normal processing session.
+prune_success(){
+  python3 - "$LOGROOT" <<'PRUNE_SUCCESS'
+import json,os,re,stat,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+pattern=re.compile(r'(?:server-(?:full|package|headless|br|auto)-\d{8}T\d{6}Z-[A-Za-z0-9]+|build-atgv-release-\d{8}-\d{6}-\d+-release)\.log')
+def safe(p):
+    st=p.lstat()
+    return stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
+for receipt in root.glob('*.log.json'):
+    try:
+        log=receipt.with_name(receipt.name[:-5])
+        if not pattern.fullmatch(log.name) or not safe(receipt) or receipt.stat().st_size>65536: continue
+        d=json.loads(receipt.read_text())
+        if d.get('schema')!=1 or d.get('log')!=log.name or type(d.get('exit')) is not int or d['exit'] not in (0,3,130,143): continue
+        if log.exists():
+            if not safe(log): continue
+            log.unlink()
+        receipt.unlink()
+    except (OSError,ValueError,AttributeError): continue
+PRUNE_SUCCESS
+}
 finish(){
   local rc="$1"
-  if [[ -n "$tmp" ]]; then rm -f -- "$tmp" || true; fi
-  launch_log "Exit status: $rc" || true
+  trap - EXIT
+  set +e
+  if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+  launch_log "Exit status: $rc"
+  if [[ -n "$LAUNCH_LOG" && -f "$LAUNCH_LOG" ]]; then
+    if (( rc != 0 && rc != 130 && rc != 143 && FINAL_RECORDED == 0 )); then
+      if ! save_error "$ACTIVE_REPO" "$ACTIVE_PHASE" "$rc" "$ACTIVE_SOURCE" "$ACTIVE_OFFSET"; then
+        printf 'Could not save structured failure; private capture retained: %s\n' "$LAUNCH_LOG" >&2
+        process_error_reports keep || true
+        return "$rc"
+      fi
+    fi
+    prune_success || true
+    rm -f -- "$LAUNCH_LOG"
+  fi
+  process_error_reports keep || true
+  return "$rc"
 }
 # Capture console output without recording configured secrets. Detailed
 # build/test logs remain the authoritative issue-linked evidence.
@@ -42,6 +205,30 @@ with open(sys.argv[1],"a",encoding="utf-8") as log:
         sys.stdout.write(line);sys.stdout.flush()
 ' "$LAUNCH_LOG"
 }
+# Load dotenv only within a retry subprocess after a remote authentication error.
+load_credentials(){
+  local cred="$LAUNCH_HOME/credentials/.env" line key value
+  [[ -d "$LAUNCH_HOME/credentials" && ! -L "$LAUNCH_HOME/credentials" && -O "$LAUNCH_HOME/credentials" && -f "$cred" && ! -L "$cred" && -O "$cred" ]] || { launch_log 'ERROR: credentials/.env missing or unsafe.'; return 1; }
+  [[ "$(stat -c %a "$LAUNCH_HOME/credentials")" == 700 && "$(stat -c %a "$cred")" =~ ^[46]00$ ]] || { launch_log 'ERROR: credentials require directory mode 700 and file mode 600 or 400.'; return 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ "$line" =~ ^(GITHUB_USER_EMAIL|GITHUB_PAT|ATLASSIAN_USER_EMAIL|ATLASSIAN_API_TOKEN)=(.*)$ ]] || { launch_log 'ERROR: invalid dotenv syntax.'; return 1; }
+    key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+    if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then value=${value:1:${#value}-2}; fi
+    [[ -n "$value" && ! "$value" =~ [[:space:]] ]] || { launch_log 'ERROR: invalid dotenv value.'; return 1; }
+    printf -v "$key" '%s' "$value"; export "$key"
+  done < "$cred"
+  if [[ -n "${GITHUB_PAT:-}" ]]; then
+    command -v gh >/dev/null || { launch_log 'ERROR: GitHub CLI required for PAT fallback.'; return 1; }
+    export GH_TOKEN="$GITHUB_PAT"
+    export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.https://github.com.helper GIT_CONFIG_VALUE_0='' GIT_CONFIG_KEY_1=credential.https://github.com.helper GIT_CONFIG_VALUE_1='!gh auth git-credential'
+  fi
+  launch_log 'Authentication fallback: protected credentials loaded for this operation only.'
+}
+auth_error(){
+  grep -Eiq 'HTTP[^[:digit:]]*(401|403)([^[:digit:]]|$)|returned error: (401|403)([^[:digit:]]|$)|(^|[[:space:]])403[[:space:]]+Forbidden|remote:.*(permission.*denied|access.*denied|not authorized|authentication failed|write access.*not granted)|permission denied \(publickey|authentication failed for|could not read Username|not logged into any GitHub hosts|not authenticated|GH_TOKEN environment variable|bad credentials' "$1"
+}
 usage(){ cat <<'EOF'
 Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   (none)          Check main revisions; test/build only new or unverified source
@@ -57,7 +244,7 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --headless      Real isolated VS Code extension-host smoke test
   --br-upload     Local BR document import and chunking test
   --health-only   Server, repositories and test module health
-  --issues        Report failures and reconcile linked resolved logs
+  --issues        Retry pending per-project GitHub error reports
   --cleanup       Consolidate positively identified ATGV files from parent home
   --check         Validate fetched scripts without running builds
   --help          Show this menu
@@ -84,27 +271,33 @@ release_lock="$BASE/.atgv-release.lock"
 [[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || fail 'Unsafe release lock.'
 exec 7>>"$release_lock"
 if ! flock -n 7; then launch_log 'Existing release build running; skipped.'; exit 0; fi
-# Start every new processing session with an empty log directory. The operator
-# has requested that previous successful AND failed logs/receipts be removed.
-# Never follow symlinks, cross mounted filesystems or remove directories.
-# Explicit issue inspection and log migration need their existing evidence.
+# Submit unsent previous error files before clearing logs. An unavailable
+# GitHub must not cause loss of the only pending failure evidence.
 case "$LAUNCH_MODE" in
-  --issues|--consolidate-logs|--cleanup) ;;
+  --clean-logs)
+    find "$LOGROOT" -xdev -type f -delete || fail 'Cannot clear previous logs.'
+    ;;
+  --issues)
+    rc=0; process_error_reports keep || rc=$?
+    exit "$rc"
+    ;;
+  --consolidate-logs|--cleanup) ;;
   *)
-    [[ ! -L "$LOGROOT" && -d "$LOGROOT" && -O "$LOGROOT" ]] || fail 'Unsafe logs directory.'
-    find "$LOGROOT" -xdev -type f -delete || fail 'Cannot clear previous logs; processing not started.'
-    launch_log "Previous log files cleared: $LOGROOT"
+    process_error_reports clear || true
+    find "$LOGROOT" -xdev -type f ! -name 'error-*.log' -delete || fail 'Cannot clear previous logs; processing not started.'
     ;;
 esac
 flock -u 7
 exec 7>&-
 if [[ "$LAUNCH_MODE" == --clean-logs ]]; then exit 0; fi
-LAUNCH_LOG="$(mktemp "$LOGROOT/run-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log")"
+# Use temporary private capture; successful or skipped runs keep no transcript.
+LAUNCH_LOG="$(mktemp "$LOGROOT/.run-session-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
 trap 'finish "$?"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
-launch_log "Session log: $LAUNCH_LOG"
+launch_log "Capturing diagnostics; only failures produce persistent logs."
+begin_stage run launcher
 # Move only recognizable completed legacy logs and their receipts, never
 # application data, active/unknown logs, tracked files, links or collisions.
 consolidate_logs(){
@@ -225,7 +418,7 @@ CONSOLIDATE_LOGS
   )
 }
 # Legacy migration is explicit only: never reintroduce old logs into a fresh session.
-if [[ "$LAUNCH_MODE" == --consolidate-logs ]]; then consolidate_logs; exit $?; fi
+if [[ "$LAUNCH_MODE" == --consolidate-logs ]]; then begin_stage run log-maintenance; consolidate_logs; exit $?; fi
 # Daily, narrowly scoped maintenance under the launcher lock. Never upgrade
 # the whole OS or mutate project manifests/lockfiles. A failure is visible but
 # must not prevent independent source tests or the ATGV release pipeline.
@@ -325,37 +518,19 @@ modules_checked=0
 ensure_modules_for_work(){
   if (( modules_checked )); then return 0; fi
   modules_checked=1
-  maintain_modules 0 || { module_rc=$?; launch_log 'WARNING: module maintenance incomplete; continue independent tests/build with available tools.'; }
+  local offset
+  offset=$(stat -c %s "$LAUNCH_LOG") || offset=0
+  maintain_modules 0 || {
+    module_rc=$?
+    launch_log 'WARNING: module maintenance incomplete; continue independent tests/build with available tools.'
+    save_error run modules "$module_rc" unknown "$offset" || return 1
+  }
 }
 managed_tools="$BASE/managed-build-tools"
 if [[ -d "$managed_tools" && ! -L "$managed_tools" && -O "$managed_tools" && -f "$managed_tools/.atgv-managed" && ! -L "$managed_tools/.atgv-managed" ]]; then
   export PATH="$managed_tools/node_modules/.bin:$PATH"
 fi
-if [[ "$LAUNCH_MODE" == --update-modules ]]; then maintain_modules 1 || module_rc=$?; exit "$module_rc"; fi
-# Load dotenv only within a retry subprocess after a remote authentication error.
-load_credentials(){
-  local cred="$LAUNCH_HOME/credentials/.env" line key value
-  [[ -d "$LAUNCH_HOME/credentials" && ! -L "$LAUNCH_HOME/credentials" && -O "$LAUNCH_HOME/credentials" && -f "$cred" && ! -L "$cred" && -O "$cred" ]] || { launch_log 'ERROR: credentials/.env missing or unsafe.'; return 1; }
-  [[ "$(stat -c %a "$LAUNCH_HOME/credentials")" == 700 && "$(stat -c %a "$cred")" =~ ^[46]00$ ]] || { launch_log 'ERROR: credentials require directory mode 700 and file mode 600 or 400.'; return 1; }
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line=${line%$'\r'}
-    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
-    [[ "$line" =~ ^(GITHUB_USER_EMAIL|GITHUB_PAT|ATLASSIAN_USER_EMAIL|ATLASSIAN_API_TOKEN)=(.*)$ ]] || { launch_log 'ERROR: invalid dotenv syntax.'; return 1; }
-    key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
-    if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then value=${value:1:${#value}-2}; fi
-    [[ -n "$value" && ! "$value" =~ [[:space:]] ]] || { launch_log 'ERROR: invalid dotenv value.'; return 1; }
-    printf -v "$key" '%s' "$value"; export "$key"
-  done < "$cred"
-  if [[ -n "${GITHUB_PAT:-}" ]]; then
-    command -v gh >/dev/null || { launch_log 'ERROR: GitHub CLI required for PAT fallback.'; return 1; }
-    export GH_TOKEN="$GITHUB_PAT"
-    export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.https://github.com.helper GIT_CONFIG_VALUE_0='' GIT_CONFIG_KEY_1=credential.https://github.com.helper GIT_CONFIG_VALUE_1='!gh auth git-credential'
-  fi
-  launch_log 'Authentication fallback: protected credentials loaded for this operation only.'
-}
-auth_error(){
-  grep -Eiq 'HTTP[^[:digit:]]*(401|403)([^[:digit:]]|$)|returned error: (401|403)([^[:digit:]]|$)|(^|[[:space:]])403[[:space:]]+Forbidden|remote:.*(permission.*denied|access.*denied|not authorized|authentication failed|write access.*not granted)|permission denied \(publickey|authentication failed for|could not read Username|not logged into any GitHub hosts|not authenticated|GH_TOKEN environment variable|bad credentials' "$1"
-}
+if [[ "$LAUNCH_MODE" == --update-modules ]]; then begin_stage run modules; maintain_modules 1 || module_rc=$?; exit "$module_rc"; fi
 # Retry read-only/network preparation once, never on local filesystem errors.
 # Captured output is redacted before it reaches the persistent transcript.
 AUTH_FALLBACK_USED=0
@@ -446,6 +621,7 @@ PROJECT_TESTS
   if (( rc == 124 || rc == 137 )); then launch_log "$name: test deadline exceeded; continue independent work."; fi
   printf '%s: test exit status: %s\n' "$name" "$rc" >> "$output" || { launch_log "$name: ERROR writing test completion marker."; return 1; }
   launch_log "$name: test exit status: $rc"
+  if (( rc == 0 )); then rm -f -- "$output" || return 1; fi
   return "$rc"
 }
 check_project(){
@@ -503,6 +679,8 @@ check_project(){
     if [[ "$action" == run ]]; then
       source=$(project_git -C "$dir" rev-parse HEAD) || return 1
       [[ "$source" =~ ^[a-f0-9]{40}$ ]] || return 1
+      ACTIVE_SOURCE="$source"
+      ACTIVE_PHASE=test
       marker="$BASE/.atgv-project-$name-tested"
       [[ ! -L "$marker" && ( ! -e "$marker" || ( -f "$marker" && -O "$marker" ) ) ]] || { launch_log "$name: ERROR unsafe test checkpoint."; return 1; }
       if [[ -z "$LAUNCH_MODE" && -f "$marker" && "$(cat "$marker")" == "$source" ]]; then
@@ -527,13 +705,20 @@ case "${1:-}" in
     action=check
     case "${1:-}" in ''|--run-projects|--test-projects) action=run ;; --sync-projects) action=sync ;; --health-only) action=audit ;; esac
     for name in esports phd schoolday; do
-      check_project "$name" "$action" || project_rc=1
+      begin_stage "$name" "$action"
+      if check_project "$name" "$action"; then :
+      else
+        err=$?
+        project_rc=1
+        save_error "$name" "$ACTIVE_PHASE" "$err" "$ACTIVE_SOURCE" "$ACTIVE_OFFSET" || fail 'Cannot retain project failure evidence.'
+      fi
     done
     if (( module_rc != 0 )); then project_rc=1; fi
     launch_log "Project checks exit status: $project_rc"
-    case "${1:-}" in --projects|--sync-projects|--run-projects|--test-projects) exit "$project_rc" ;; esac
+    case "${1:-}" in --projects|--sync-projects|--run-projects|--test-projects) FINAL_RECORDED=1; exit "$project_rc" ;; esac
     ;;
 esac
+begin_stage aiatech-assist sync
 AUTH_FALLBACK_USED=0
 [[ -d "$REPO" && ! -L "$REPO" ]] || fail 'Missing or unsafe extension checkout.'
 [[ "$(git -C "$REPO" rev-parse --show-toplevel)" == "$REPO" ]] || fail 'Invalid extension checkout root.'
@@ -544,21 +729,26 @@ case "$origin" in https://github.com/aidilazharo/aiatech-assist|https://github.c
 auth_retry project_git -C "$REPO" fetch --no-tags https://github.com/aidilazharo/aiatech-assist.git '+refs/heads/main:refs/remotes/origin/main' || fail 'Fetch failed; existing runner preserved, not executed.'
 revision="$(git -C "$REPO" rev-parse --verify 'refs/remotes/origin/main^{commit}')" || fail 'Cannot resolve trusted main.'
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid revision.'
+ACTIVE_SOURCE="$revision"
 # A successful release records both exact source revisions (after any version
 # increment). No build, test, AI repair or optional pipeline on unchanged code.
 if [[ -z "$LAUNCH_MODE" ]]; then
   released_pair="$BASE/.atgv-last-published-sources"
   [[ ! -L "$released_pair" && ( ! -e "$released_pair" || ( -f "$released_pair" && -O "$released_pair" ) ) ]] || fail 'Unsafe release checkpoint.'
   if [[ -f "$released_pair" ]]; then
+    begin_stage tech-stacks-skills sync
     lib_remote=$(auth_retry project_git ls-remote --exit-code https://github.com/aidilazharo/tech-stacks-skills.git refs/heads/main) || fail 'Cannot check library main; no build started.'
     lib_revision=$(printf '%s\n' "$lib_remote" | awk '$2=="refs/heads/main" && NF==2 {print $1}')
     [[ "$lib_revision" =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid library main revision.'
+    ACTIVE_SOURCE="$lib_revision"
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
       launch_log 'ATGV Extension and Library: NO NEW CODE; both sources already published. No build, tests or AI repair started.'
+      FINAL_RECORDED=1
       exit "$project_rc"
     fi
   fi
 fi
+begin_stage aiatech-assist runner "$revision"
 case "$LAUNCH_MODE" in
   ''|--build-full|--build-package) ensure_modules_for_work; if (( module_rc != 0 )); then project_rc=1; fi ;;
 esac
@@ -574,6 +764,9 @@ launch_log "Runner updated from $revision"
 export ATGV_RUNNER_REVISION="$revision"
 export ATGV_LAUNCH_HOME="$LAUNCH_HOME"
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
+# The master launcher owns per-project error reporting; avoid competing
+# generic issue reporters inside the ATGV pipeline for this invocation.
+export ATGV_SERVER_REPORT_ISSUES=0 ATGV_REPAIR_ISSUES=0
 # GitHub CLI preflight is read-only. Only a remote authentication failure can
 # enable fallback credentials for the ATGV release/issue runner.
 case "${1:-}" in
@@ -587,5 +780,13 @@ if (( AUTH_FALLBACK_USED )); then
 else
   /bin/bash "$TARGET" "$@" 2>&1 | log_stream || rc=$?
 fi
-if (( rc != 0 )); then exit "$rc"; fi
+if (( rc != 0 )); then
+  if (( rc != 130 && rc != 143 )); then
+    read -r error_repo error_phase error_source <<< "$(atgv_failure_context)"
+    save_error "$error_repo" "$error_phase" "$rc" "$error_source" "$ACTIVE_OFFSET" || fail 'Cannot retain ATGV failure evidence.'
+  fi
+  FINAL_RECORDED=1
+  exit "$rc"
+fi
+FINAL_RECORDED=1
 exit "$project_rc"
