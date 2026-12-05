@@ -352,7 +352,7 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --run-projects  Compatibility alias for --test-projects
   --projects      Check/clone esports, phd and schoolday; report remote status
   --sync-projects Check/clone and fast-forward clean main checkouts only
-  --build-full    Full tests; version increment when weekday release rules permit
+  --build-full    Daily full tests if due; weekday-only base version increment
   --build-package Package only; no base version increment or AI source repair
   --headless      Real isolated VS Code extension-host smoke test
   --br-upload     Local BR document import and chunking test
@@ -897,10 +897,15 @@ for obsolete in "$BASE/run.sh" "$BASE/server-runner.sh"; do
 done
 flock -u 7
 exec 7>&-
-# A successful release records both exact source revisions (after any version
-# increment). No build, test, AI repair or optional pipeline on unchanged code.
+# Skip unchanged ATGV sources only after today's Malaysian-calendar full tests
+# have passed. A new date must reach the builder even with no source changes.
 if [[ -z "$LAUNCH_MODE" ]]; then
   released_pair="$BASE/.atgv-last-published-sources"
+  daily_marker="$BASE/.atgv-last-full-test-day"
+  [[ ! -L "$daily_marker" && ( ! -e "$daily_marker" || ( -f "$daily_marker" && -O "$daily_marker" ) ) ]] || fail 'Unsafe daily full-test checkpoint.'
+  today=$(TZ=Asia/Kuala_Lumpur date +%F) || fail 'Cannot determine Malaysian calendar date.'
+  daily_done=0
+  if [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then daily_done=1; fi
   [[ ! -L "$released_pair" && ( ! -e "$released_pair" || ( -f "$released_pair" && -O "$released_pair" ) ) ]] || fail 'Unsafe release checkpoint.'
   if [[ -f "$released_pair" ]]; then
     begin_stage tech-stacks-skills sync
@@ -909,9 +914,12 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     [[ "$lib_revision" =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid library main revision.'
     ACTIVE_SOURCE="$lib_revision"
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
-      launch_log 'ATGV Extension and Library: NO NEW CODE; both sources already published. No build, tests or AI repair started.'
-      FINAL_RECORDED=1
-      exit "$project_rc"
+      if (( daily_done )); then
+        launch_log 'ATGV Extension and Library: NO NEW CODE; daily full tests already passed. No build, tests or AI repair started.'
+        FINAL_RECORDED=1
+        exit "$project_rc"
+      fi
+      launch_log "ATGV Extension and Library: unchanged sources; full tests required for $today."
     fi
   fi
 fi
