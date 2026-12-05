@@ -902,17 +902,17 @@ for obsolete in "$BASE/run.sh" "$BASE/server-runner.sh"; do
 done
 flock -u 7
 exec 7>&-
-# Skip unchanged published ATGV sources after today's Malaysian-calendar full test
-# attempt, even when it failed. A new date must reach the builder.
+# From 01:00 Malaysian time, unchanged published sources must reach the builder
+# until today's full regression suite has passed. Failed attempts do not count.
 if [[ -z "$LAUNCH_MODE" ]]; then
   released_pair="$BASE/.atgv-last-published-sources"
   daily_marker="$BASE/.atgv-last-full-test-day"
-  attempt_marker="$BASE/.atgv-last-full-test-attempt-day"
-  [[ ! -L "$attempt_marker" && ( ! -e "$attempt_marker" || ( -f "$attempt_marker" && -O "$attempt_marker" ) ) ]] || fail 'Unsafe daily full-test attempt checkpoint.'
   [[ ! -L "$daily_marker" && ( ! -e "$daily_marker" || ( -f "$daily_marker" && -O "$daily_marker" ) ) ]] || fail 'Unsafe daily full-test checkpoint.'
-  today=$(TZ=Asia/Kuala_Lumpur date +%F) || fail 'Cannot determine Malaysian calendar date.'
+  local_clock=$(TZ=Asia/Kuala_Lumpur date '+%F %H') || fail 'Cannot determine Malaysian calendar date.'
+  read -r today hour <<< "$local_clock"
+  [[ "$hour" =~ ^([01][0-9]|2[0-3])$ ]] || fail 'Invalid Malaysian clock.'
   daily_done=0
-  if [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]] || [[ -f "$attempt_marker" && "$(cat "$attempt_marker")" == "$today" ]]; then daily_done=1; fi
+  if [[ "$hour" == 00 ]] || [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then daily_done=1; fi
   [[ ! -L "$released_pair" && ( ! -e "$released_pair" || ( -f "$released_pair" && -O "$released_pair" ) ) ]] || fail 'Unsafe release checkpoint.'
   if [[ -f "$released_pair" ]]; then
     begin_stage tech-stacks-skills sync
@@ -922,12 +922,12 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     ACTIVE_SOURCE="$lib_revision"
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
       if (( daily_done )); then
-        launch_log 'ATGV Extension and Library: NO NEW CODE; daily full-test attempt already recorded. No build, tests or AI repair started.'
+        launch_log 'ATGV Extension and Library: NO NEW CODE; before 01:00 MYT or daily full tests already passed. No build or full tests started.'
         run_other_projects run
         FINAL_RECORDED=1
         exit "$project_rc"
       fi
-      launch_log "ATGV Extension and Library: unchanged sources; full tests required for $today."
+      launch_log "ATGV Extension and Library: unchanged sources; full tests required for $today (01:00 MYT schedule, retry until pass)."
     fi
   fi
 fi
