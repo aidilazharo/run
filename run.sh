@@ -140,7 +140,7 @@ report_error(){
   [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
   project="${file##*/}"; project="${project#error-}"; project="${project%%--*}"
   case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) return 1 ;; esac
-  # Acknowledged errors remain local evidence until explicitly cleared.
+  # Acknowledged errors remain local evidence until retention or explicit cleanup.
   if grep -Eq "^RUN_ERROR_ISSUE https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$" "$file"; then return 0; fi
   url=$(report_once "$file") || rc=$?
   if (( rc == 77 )); then
@@ -214,6 +214,51 @@ for receipt in root.glob('*.log.json'):
     except (OSError,ValueError,AttributeError): continue
 PRUNE_SUCCESS
 }
+# Keep the ten newest persistent top-level logs, regardless of project or
+# success/failure type. Retry issue reporting before deleting old evidence.
+# Hold the launcher lock in the caller and both secondary locks here.
+prune_old_logs(){
+  local issue_lock="$LAUNCH_HOME/.run-error-report.lock" release_lock="$BASE/.atgv-release.lock"
+  [[ ! -L "$issue_lock" && ( ! -e "$issue_lock" || ( -f "$issue_lock" && -O "$issue_lock" ) ) ]] || return 1
+  [[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || return 1
+  (
+    exec 7>>"$release_lock" || exit 1
+    flock -n 7 || exit 0
+    exec 6>>"$issue_lock" || exit 1
+    flock -n 6 || exit 0
+    python3 - "$LOGROOT" <<'PRUNE_OLD_LOGS'
+import os, stat, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+logs = []
+for p in root.glob('*.log'):
+    if p.name.startswith('.'):
+        continue
+    try:
+        st = p.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            logs.append((st.st_mtime_ns, p.name, p, st.st_dev, st.st_ino))
+    except FileNotFoundError:
+        continue
+for _, _, p, dev, ino in sorted(logs)[:max(0, len(logs)-10)]:
+    try:
+        st = p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_dev, st.st_ino) != (dev, ino):
+            continue
+        p.unlink()
+        receipt = p.with_name(p.name + '.json')
+        try:
+            meta = receipt.lstat()
+            if stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid():
+                receipt.unlink()
+        except FileNotFoundError:
+            pass
+        print('Removed old log:', p.name)
+    except FileNotFoundError:
+        continue
+PRUNE_OLD_LOGS
+  )
+}
 finish(){
   local rc="$1"
   trap - EXIT ERR
@@ -241,6 +286,9 @@ finish(){
   if (( ! SKIPPED )) && [[ "$LAUNCH_MODE" != --clean-logs && "$LAUNCH_MODE" != --issues ]] &&
      command -v flock >/dev/null && [[ -d "$LOGROOT" && ! -L "$LOGROOT" && -O "$LOGROOT" ]]; then
     report_pending_locked || true
+  fi
+  if (( HAVE_LOCK && ! SKIPPED )); then
+    prune_old_logs || printf 'WARNING: log retention incomplete.\n' >&2
   fi
   return "$rc"
 }
@@ -351,8 +399,8 @@ if ! flock -n 7; then
   launch_log 'Existing release build running; skipped.'
   exit 0
 fi
-# Never remove error files on a normal run, whether submitted or not.
-# Explicit --clean-logs remains the operator's opt-in to delete history.
+# Normal runs retain at most ten persistent logs after issue reporting.
+# Explicit --clean-logs removes the entire log history.
 # Avoid removing other invocations' temporary startup captures.
 case "$LAUNCH_MODE" in
   --clean-logs)
@@ -367,7 +415,7 @@ case "$LAUNCH_MODE" in
     ;;
   --consolidate-logs|--cleanup) ;;
   *)
-    # Retry prior issues without discarding their detailed logs.
+    # Retry prior issues before applying the rolling retention limit.
     report_pending_locked || true
     # Only clean obsolete successful logs, as verified by their receipts.
     prune_success || true
@@ -375,6 +423,7 @@ case "$LAUNCH_MODE" in
 esac
 flock -u 7
 exec 7>&-
+prune_old_logs || launch_log 'WARNING: initial log retention incomplete.'
 begin_stage run launcher
 # Move only recognizable completed legacy logs and their receipts, never
 # application data, active/unknown logs, tracked files, links or collisions.
