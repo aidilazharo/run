@@ -1,0 +1,8 @@
+logs/
+credentials/
+.env
+*.log
+*.log.json
+node_modules/
+__pycache__/
+*.pyc
