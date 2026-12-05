@@ -259,6 +259,23 @@ for _, _, p, dev, ino in sorted(logs)[:max(0, len(logs)-10)]:
 PRUNE_OLD_LOGS
   )
 }
+# Native ATGV repairs run inside the release builder. The central helper handles
+# other project/launcher failures only after priority release and reporting work.
+dispatch_codex_repairs(){
+  (( ${#SESSION_ERRORS[@]} > 0 )) || return 0
+  case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full) ;; *) return 0 ;; esac
+  local checkout="$LAUNCH_HOME/run" helper="$LAUNCH_HOME/run/server-improve-run.py" launcher="$LAUNCH_HOME/run/run.sh" release_lock="$BASE/.atgv-release.lock" expected
+  [[ -d "$checkout" && ! -L "$checkout" && -O "$checkout" && -f "$helper" && ! -L "$helper" && -O "$helper" && -f "$launcher" && ! -L "$launcher" && -O "$launcher" ]] || { printf 'CODEX_DEFERRED: trusted central checkout missing.\n'; return 0; }
+  [[ "$(realpath -- "${BASH_SOURCE[0]}")" == "$launcher" ]] || return 0
+  expected=$(git -C "$checkout" rev-parse HEAD:server-improve-run.py) || return 1
+  [[ "$(git -C "$checkout" hash-object --no-filters -- "$helper")" == "$expected" ]] || { printf 'CODEX_DEFERRED: helper differs from committed source.\n'; return 1; }
+  [[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || return 1
+  (
+    exec 7>>"$release_lock" || exit 1
+    flock -n 7 || exit 0
+    python3 "$helper" --dispatch "$launcher" "$LOGROOT" "${SESSION_ERRORS[@]}"
+  )
+}
 finish(){
   local rc="$1"
   trap - EXIT ERR
@@ -288,6 +305,7 @@ finish(){
     report_pending_locked || true
   fi
   if (( HAVE_LOCK && ! SKIPPED )); then
+    dispatch_codex_repairs || printf 'WARNING: automatic Codex repair deferred; error evidence retained.\n' >&2
     prune_old_logs || printf 'WARNING: log retention incomplete.\n' >&2
   fi
   return "$rc"
@@ -344,7 +362,7 @@ auth_error(){
 }
 usage(){ cat <<'EOF'
 Usage: ~/run/run.sh [MODE] (or ~/run.sh)
-  (none)          Check main revisions; test/build only new or unverified source
+  (none)          Check main revisions; ATGV priority, tests, failure-only Codex repair
   --update-modules Refresh required build tools only (force daily maintenance)
   --clean-logs     Clear all regular files in the central log directory and exit
   --consolidate-logs Move recognized legacy logs into the central log directory
