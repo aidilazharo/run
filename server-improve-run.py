@@ -468,10 +468,12 @@ def issue_number(report):
     body='\n'.join(('<!-- RUN-SERVER-ERROR-V1 '+fp+' -->','Automated server failure report.','Repository: '+repo,'Phase: '+report['phase'],'Exit code: '+code,'Source revision: '+report['source'],'Fingerprint: '+fp,'The full error log remains private on the server. Reproduce the failure before proposing or closing a fix.'))
     return repo,title,body
 
-def close_verified(report,repo,commit):
+def close_verified(report,repo,commit,verified_head=None):
     name=report['project']
     target,title,body=issue_number(report)
-    if remote_head(repo,name)!=commit: return
+    verified_head=verified_head or commit
+    if remote_head(repo,name)!=verified_head: return False
+    closed=False
     user=command(['gh','api','user','--jq','.login'],timeout=60).decode().strip().lower()
     rows=json.loads(command(['gh','issue','list','--repo',target,'--state','open','--limit','1000','--json','number,title,body,author'],timeout=60))
     for row in rows:
@@ -479,9 +481,41 @@ def close_verified(report,repo,commit):
         number=row.get('number')
         if type(number)!=int or number<1: continue
         latest=json.loads(command(['gh','api','repos/'+target+'/issues/'+str(number)],timeout=60))
-        if latest.get('state')!='open' or latest.get('title')!=title or latest.get('body')!=body or str((latest.get('user') or {}).get('login','')).lower() not in (user,'aidilazharo') or remote_head(repo,name)!=commit: continue
+        if latest.get('state')!='open' or latest.get('title')!=title or latest.get('body')!=body or str((latest.get('user') or {}).get('login','')).lower() not in (user,'aidilazharo') or remote_head(repo,name)!=verified_head: continue
         command(['gh','issue','close',str(number),'--repo',target,'--reason','completed','--comment','Verified source repair: https://github.com/'+target+'/commit/'+commit+'. Original isolated check failed; independent candidate checks passed. This is server-test evidence, not production deployment certification.'],timeout=60)
         print('VERIFIED_ISSUE_CLOSED:',target,number,flush=True)
+        closed=True
+    return closed
+
+def closure_record(report,candidate):
+    state=private_dir(Path.home()/'extension-library'/'.run-codex-state')
+    fingerprint=hashlib.sha256(json.dumps([report['project'],report['phase'],report['source'],report['exit']],sort_keys=True).encode()).hexdigest()[:20]
+    path=state/('closure-'+fingerprint+'.json')
+    atomic_write(path,(json.dumps({'report':report,'candidate':candidate})+'\n').encode(),0o600)
+    return path
+
+def reconcile():
+    launcher=Path(sys.argv[2])
+    verify_lock(launcher)
+    root=Path.home()/'extension-library'
+    state=root/'.run-codex-state'
+    if not state.exists(): return 0
+    private_dir(state)
+    for path in sorted(state.glob('closure-*.json'))[:30]:
+        try:
+            row=json.loads(read_owned(path,65536))
+            report=row['report'];candidate=row['candidate'];name=report['project']
+            if name not in PROJECTS or report['phase']!='test' or not re.fullmatch(r'[a-f0-9]{40}',candidate) or not re.fullmatch(r'[a-f0-9]{40}',report['source']) or type(report['exit'])!=int: continue
+            repo=Path.home()/name/name
+            current=trusted_source(repo,name)
+            # The normal launcher must have tested the exact current revision.
+            marker=root/('.atgv-project-'+name+'-tested')
+            if read_owned(marker,1024).decode().strip()!=current: continue
+            if subprocess.run(['/usr/bin/git','-C',str(repo),'merge-base','--is-ancestor',candidate,current],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60).returncode: continue
+            if close_verified(report,repo,candidate,current): path.unlink()
+        except (OSError,RuntimeError,KeyError,ValueError,subprocess.TimeoutExpired):
+            continue
+    return 0
 
 def project_repair(launcher,report):
     name=report['project']
@@ -516,9 +550,11 @@ def project_repair(launcher,report):
         candidate=commit_patch(repo,name,source,changes)
         rc,infra=validate(repo,candidate,name,launcher,work,validator,'candidate')
         if rc or infra: raise RuntimeError('Candidate failed independent checks; no push')
+        pending=closure_record(report,candidate)
         push_patch(repo,name,source,candidate)
         print('CODEX_REPAIR_PUSHED:',name,candidate,flush=True)
-        try: close_verified(report,repo,candidate)
+        try:
+            if close_verified(report,repo,candidate): pending.unlink()
         except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired): print('ISSUE_CLOSURE_DEFERRED:',name)
 
 def dispatch():
@@ -555,6 +591,8 @@ def dispatch():
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv)==3 and sys.argv[1]=='--reconcile':
+            sys.exit(reconcile())
         sys.exit(dispatch() if len(sys.argv)>=4 and sys.argv[1]=='--dispatch' else main())
     except (OSError, RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
         print('Codex maintenance stopped:', type(exc).__name__, str(exc) if isinstance(exc, RuntimeError) else 'check account, paths and tools', file=sys.stderr)
