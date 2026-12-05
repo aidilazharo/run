@@ -8,7 +8,7 @@ LAUNCH_HOME="$(cd -- "${HOME:?HOME required}" && pwd -P)"
 BASE="$LAUNCH_HOME/extension-library"
 REPO="$BASE/aiatech-assist"
 LOCK="$BASE/.atgv-launcher.lock"
-TARGET="$BASE/server-runner.sh"
+TARGET="$REPO/scripts/server-runner.sh"
 LOGROOT="$LAUNCH_HOME/logs"
 LAUNCH_LOG=''
 LAUNCH_MODE="${1:-}"
@@ -725,11 +725,49 @@ AUTH_FALLBACK_USED=0
 if git -C "$BASE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then fail 'Install outside Git checkouts.'; fi
 origin="$(git -C "$REPO" remote get-url --all origin)" || fail 'Missing origin.'
 case "$origin" in https://github.com/aidilazharo/aiatech-assist|https://github.com/aidilazharo/aiatech-assist.git|git@github.com:aidilazharo/aiatech-assist.git|ssh://git@github.com/aidilazharo/aiatech-assist.git) ;; *) fail 'Unexpected origin.';; esac
-[[ ! -L "$TARGET" && ( ! -e "$TARGET" || ( -f "$TARGET" && -O "$TARGET" ) ) ]] || fail 'Unsafe runner destination.'
 auth_retry project_git -C "$REPO" fetch --no-tags https://github.com/aidilazharo/aiatech-assist.git '+refs/heads/main:refs/remotes/origin/main' || fail 'Fetch failed; existing runner preserved, not executed.'
 revision="$(git -C "$REPO" rev-parse --verify 'refs/remotes/origin/main^{commit}')" || fail 'Cannot resolve trusted main.'
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid revision.'
 ACTIVE_SOURCE="$revision"
+# Synchronize the dedicated checkout before using its tracked runner. Never
+# reset a dirty checkout or delete a tracked historical launcher by hand.
+# Main's removal of scripts/run.sh is applied by the normal fast-forward.
+[[ "$(project_git -C "$REPO" symbolic-ref --quiet --short HEAD)" == main ]] || fail 'Extension checkout must be on main.'
+git -C "$REPO" merge-base --is-ancestor HEAD "$revision" || fail 'Extension checkout has local commits or diverged; refusing automatic overwrite.'
+entry="$(git -C "$REPO" ls-tree "$revision" -- scripts/server-runner.sh)" || fail 'Cannot inspect runner.'
+[[ "$entry" =~ ^100(644|755)[[:space:]]blob[[:space:]]([a-f0-9]{40})[[:space:]] ]] || fail 'Runner is not a tracked regular file.'
+runner_blob="${BASH_REMATCH[2]}"
+[[ -z "$(git -C "$REPO" ls-tree "$revision" -- scripts/run.sh)" ]] || fail 'Trusted main unexpectedly contains a duplicate launcher.'
+# Acquire both locks while synchronizing and removing exact obsolete copies.
+exec 7>>"$release_lock"
+if ! flock -n 7; then launch_log 'Existing release build running; skipped.'; FINAL_RECORDED=1; exit "$project_rc"; fi
+legacy_checkout="$REPO/scripts/run.sh"
+if [[ -e "$legacy_checkout" || -L "$legacy_checkout" ]]; then
+  if ! git -C "$REPO" ls-files --error-unmatch -- scripts/run.sh >/dev/null 2>&1; then
+    [[ -f "$legacy_checkout" && ! -L "$legacy_checkout" && -O "$legacy_checkout" ]] || fail 'Unsafe legacy launcher in checkout; inspect manually.'
+    rm -f -- "$legacy_checkout" || fail 'Cannot remove obsolete checkout launcher.'
+    launch_log 'Removed obsolete untracked scripts/run.sh'
+  fi
+fi
+[[ -z "$(git -C "$REPO" status --porcelain --untracked-files=normal)" ]] || fail 'Extension checkout is dirty; preserve local changes and resolve before running.'
+if [[ "$(git -C "$REPO" rev-parse HEAD)" != "$revision" ]]; then
+  project_git -C "$REPO" merge --ff-only --no-overwrite-ignore "$revision" 2>&1 | log_stream || fail 'Cannot fast-forward extension checkout.'
+fi
+[[ "$(git -C "$REPO" rev-parse HEAD)" == "$revision" ]] || fail 'Extension checkout does not match pinned main.'
+[[ -d "$REPO/scripts" && ! -L "$REPO/scripts" && -f "$TARGET" && ! -L "$TARGET" && -O "$TARGET" ]] || fail 'Unsafe tracked runner.'
+[[ "$(git -C "$REPO" hash-object --no-filters -- "$TARGET")" == "$runner_blob" ]] || fail 'Tracked runner differs from trusted main.'
+bash -n "$TARGET" || fail 'Tracked runner syntax validation failed.'
+# Remove only the exact obsolete parent-level script copies after the
+# canonical runner has been verified. Never delete project data or locks.
+for obsolete in "$BASE/run.sh" "$BASE/server-runner.sh"; do
+  if [[ -e "$obsolete" || -L "$obsolete" ]]; then
+    [[ -f "$obsolete" && ! -L "$obsolete" && -O "$obsolete" ]] || fail 'Unsafe obsolete script; inspect manually.'
+    rm -f -- "$obsolete" || fail 'Cannot remove obsolete parent-level script.'
+    launch_log "Removed obsolete copy: $obsolete"
+  fi
+done
+flock -u 7
+exec 7>&-
 # A successful release records both exact source revisions (after any version
 # increment). No build, test, AI repair or optional pipeline on unchanged code.
 if [[ -z "$LAUNCH_MODE" ]]; then
@@ -752,15 +790,7 @@ begin_stage aiatech-assist runner "$revision"
 case "$LAUNCH_MODE" in
   ''|--build-full|--build-package) ensure_modules_for_work; if (( module_rc != 0 )); then project_rc=1; fi ;;
 esac
-entry="$(git -C "$REPO" ls-tree "$revision" -- scripts/server-runner.sh)" || fail 'Cannot inspect runner.'
-[[ "$entry" =~ ^100(644|755)[[:space:]]blob[[:space:]] ]] || fail 'Runner is not a tracked regular file.'
-tmp="$(mktemp "$BASE/.atgv-runner.XXXXXXXX.sh")" || fail 'Cannot create temporary runner.'
-git -C "$REPO" show "$revision:scripts/server-runner.sh" > "$tmp" || fail 'Cannot retrieve runner.'
-[[ -s "$tmp" ]] && bash -n "$tmp" || fail 'Runner validation failed; existing copy preserved.'
-chmod +x -- "$tmp" || fail 'Cannot make runner executable.'
-mv -fT -- "$tmp" "$TARGET" || fail 'Atomic replacement failed.'
-tmp=''
-launch_log "Runner updated from $revision"
+launch_log "Using tracked runner: $TARGET at $revision"
 export ATGV_RUNNER_REVISION="$revision"
 export ATGV_LAUNCH_HOME="$LAUNCH_HOME"
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
