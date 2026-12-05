@@ -829,23 +829,28 @@ check_project(){
   return 0
 }
 project_rc=$module_rc
-case "${1:-}" in
-  ''|--projects|--sync-projects|--run-projects|--test-projects|--health-only)
+run_other_projects(){
+  local action="$1" name err
+  for name in esports phd schoolday; do
+    begin_stage "$name" "$action"
+    if check_project "$name" "$action"; then :
+    else
+      err=$?
+      project_rc=1
+      save_error "$name" "$ACTIVE_PHASE" "$err" "$ACTIVE_SOURCE" "$ACTIVE_OFFSET" || fail 'Cannot retain project failure evidence.'
+    fi
+  done
+  if (( module_rc != 0 )); then project_rc=1; fi
+  launch_log "Project checks exit status: $project_rc"
+}
+case "$LAUNCH_MODE" in
+  --projects|--sync-projects|--run-projects|--test-projects|--health-only)
     action=check
-    case "${1:-}" in ''|--run-projects|--test-projects) action=run ;; --sync-projects) action=sync ;; --health-only) action=audit ;; esac
-    for name in esports phd schoolday; do
-      begin_stage "$name" "$action"
-      if check_project "$name" "$action"; then :
-      else
-        err=$?
-        project_rc=1
-        save_error "$name" "$ACTIVE_PHASE" "$err" "$ACTIVE_SOURCE" "$ACTIVE_OFFSET" || fail 'Cannot retain project failure evidence.'
-      fi
-    done
-    if (( module_rc != 0 )); then project_rc=1; fi
-    launch_log "Project checks exit status: $project_rc"
-    case "${1:-}" in --projects|--sync-projects|--run-projects|--test-projects) FINAL_RECORDED=1; exit "$project_rc" ;; esac
+    case "$LAUNCH_MODE" in --run-projects|--test-projects) action=run ;; --sync-projects) action=sync ;; --health-only) action=audit ;; esac
+    run_other_projects "$action"
+    case "$LAUNCH_MODE" in --health-only) ;; *) FINAL_RECORDED=1; exit "$project_rc" ;; esac
     ;;
+  '') launch_log 'PRIORITY: ATGV VSIX and release pipeline before other projects.' ;;
 esac
 begin_stage aiatech-assist sync
 AUTH_FALLBACK_USED=0
@@ -916,6 +921,7 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
       if (( daily_done )); then
         launch_log 'ATGV Extension and Library: NO NEW CODE; daily full tests already passed. No build, tests or AI repair started.'
+        run_other_projects run
         FINAL_RECORDED=1
         exit "$project_rc"
       fi
@@ -951,9 +957,14 @@ if (( rc != 0 )); then
   if (( rc != 130 && rc != 143 )); then
     read -r error_repo error_phase error_source <<< "$(atgv_failure_context)"
     save_error "$error_repo" "$error_phase" "$rc" "$error_source" "$ACTIVE_OFFSET" || fail 'Cannot retain ATGV failure evidence.'
+    if [[ -z "$LAUNCH_MODE" ]]; then
+      launch_log 'ATGV priority attempt failed; continuing independent project checks.'
+      run_other_projects run
+    fi
   fi
   FINAL_RECORDED=1
   exit "$rc"
 fi
+if [[ -z "$LAUNCH_MODE" ]]; then run_other_projects run; fi
 FINAL_RECORDED=1
 exit "$project_rc"
