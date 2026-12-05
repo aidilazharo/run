@@ -46,7 +46,7 @@ usage(){ cat <<'EOF'
 Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   (none)          Check main revisions; test/build only new or unverified source
   --update-modules Refresh required build tools only (force daily maintenance)
-  --clean-logs     Delete eligible completed logs from previous Malaysian days
+  --clean-logs     Clear all regular files in the central log directory and exit
   --consolidate-logs Move recognized legacy logs into the central log directory
   --test-projects Sync and test the three sibling projects only (no servers)
   --run-projects  Compatibility alias for --test-projects
@@ -74,16 +74,37 @@ chmod 700 -- "$LOGROOT"
 # captured by log_stream, so disable its separate persistent debug files.
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
 export npm_config_logs_max=0 NPM_CONFIG_LOGS_MAX=0
+# Acquire the shared lock before creating or removing any session logs.
+[[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory under the server home."
+[[ ! -L "$LOCK" && ( ! -e "$LOCK" || ( -f "$LOCK" && -O "$LOCK" ) ) ]] || fail 'Unsafe launcher lock.'
+exec 9>>"$LOCK"
+if ! flock -n 9; then launch_log 'Already running; skipped.'; exit 0; fi
+# Protect a standalone release build as well as other launcher sessions.
+release_lock="$BASE/.atgv-release.lock"
+[[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || fail 'Unsafe release lock.'
+exec 7>>"$release_lock"
+if ! flock -n 7; then launch_log 'Existing release build running; skipped.'; exit 0; fi
+# Start every new processing session with an empty log directory. The operator
+# has requested that previous successful AND failed logs/receipts be removed.
+# Never follow symlinks, cross mounted filesystems or remove directories.
+# Explicit issue inspection and log migration need their existing evidence.
+case "$LAUNCH_MODE" in
+  --issues|--consolidate-logs|--cleanup) ;;
+  *)
+    [[ ! -L "$LOGROOT" && -d "$LOGROOT" && -O "$LOGROOT" ]] || fail 'Unsafe logs directory.'
+    find "$LOGROOT" -xdev -type f -delete || fail 'Cannot clear previous logs; processing not started.'
+    launch_log "Previous log files cleared: $LOGROOT"
+    ;;
+esac
+flock -u 7
+exec 7>&-
+if [[ "$LAUNCH_MODE" == --clean-logs ]]; then exit 0; fi
 LAUNCH_LOG="$(mktemp "$LOGROOT/run-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log")"
 trap 'finish "$?"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Session log: $LAUNCH_LOG"
-[[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory under the server home."
-[[ ! -L "$LOCK" && ( ! -e "$LOCK" || ( -f "$LOCK" && -O "$LOCK" ) ) ]] || fail 'Unsafe launcher lock.'
-exec 9>>"$LOCK"
-if ! flock -n 9; then launch_log 'Already running; skipped.'; exit 0; fi
 # Move only recognizable completed legacy logs and their receipts, never
 # application data, active/unknown logs, tracked files, links or collisions.
 consolidate_logs(){
@@ -203,101 +224,8 @@ sys.exit(1 if errors else 0)
 CONSOLIDATE_LOGS
   )
 }
-case "${1:-}" in
-  --consolidate-logs) consolidate_logs; exit $? ;;
-  ''|--build-full|--build-package|--test-projects|--run-projects|--clean-logs)
-    consolidate_logs || launch_log 'WARNING: legacy log consolidation incomplete; continuing.'
-    ;;
-esac
-# Delete only recognized, completed, successful logs from earlier MYT days.
-# The current session, failed/incomplete runs and issue receipts remain intact.
-clean_daily_logs(){
-  local force="$1" day marker stamp
-  day=$(TZ=Asia/Kuala_Lumpur date +%F)
-  marker="$BASE/.atgv-logs-cleaned-day"
-  [[ ! -L "$marker" && ( ! -e "$marker" || ( -f "$marker" && -O "$marker" ) ) ]] || { launch_log 'ERROR: unsafe log cleanup marker.'; return 1; }
-  if [[ "$force" != 1 && -f "$marker" && "$(cat "$marker")" == "$day" ]]; then return 0; fi
-  launch_log "===== DAILY LOG CLEANUP ($day MYT) ====="
-  if ! python3 - "$LOGROOT" "$LAUNCH_LOG" <<'DAILY_LOG_CLEANUP' | log_stream
-import datetime as dt
-import json
-import os
-from pathlib import Path
-import re
-import stat
-import sys
-
-root, current = map(Path, sys.argv[1:])
-tz = dt.timezone(dt.timedelta(hours=8))
-today = dt.datetime.now(tz).date()
-launcher = re.compile(r'run-\d{8}T\d{6}Z-[A-Za-z0-9]+\.log')
-project = re.compile(r'(?:esports|phd|schoolday)-test-\d{8}T\d{6}Z-[A-Za-z0-9]+\.log')
-receipt_log = re.compile(r'(?:server-(?:full|package|headless|br|auto)-\d{8}T\d{6}Z-[A-Za-z0-9]+\.log|build-atgv-release-\d{8}-\d{6}-\d+-release\.log)')
-
-def owned_regular(path):
-    st = path.lstat()
-    return st if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1 else None
-
-def final_line(path, size):
-    with path.open('rb') as f:
-        f.seek(max(0, size - 8192))
-        lines = f.read().decode('utf-8', errors='replace').splitlines()
-    return next((line for line in reversed(lines) if line.strip()), '')
-
-removed = retained = errors = 0
-saved_bytes = 0
-for path in sorted(root.iterdir()):
-    if path == current or not (launcher.fullmatch(path.name) or project.fullmatch(path.name) or receipt_log.fullmatch(path.name)):
-        continue
-    try:
-        st = owned_regular(path)
-        if st is None or dt.datetime.fromtimestamp(st.st_mtime, tz).date() >= today:
-            continue
-        receipt = path.with_name(path.name + '.json')
-        if receipt.exists() or receipt.is_symlink():
-            meta = owned_regular(receipt)
-            if meta is None or meta.st_size > 65536:
-                retained += 1
-                continue
-            info = json.loads(receipt.read_text(encoding='utf-8'))
-            success = (info.get('schema') == 1 and info.get('log') == path.name
-                       and type(info.get('exit')) is int and info['exit'] == 0
-                       and not info.get('issue'))
-        elif launcher.fullmatch(path.name):
-            success = bool(re.fullmatch(r'\S+ \[ATGV launcher\] Exit status: 0', final_line(path, st.st_size)))
-        elif project.fullmatch(path.name):
-            name = path.name.split('-', 1)[0]
-            success = final_line(path, st.st_size) == name + ': test exit status: 0'
-        else:
-            success = False
-        if not success:
-            retained += 1
-            continue
-        # Do not remove files changed since inspection.
-        latest = owned_regular(path)
-        if latest is None or (latest.st_ino, latest.st_mtime_ns, latest.st_size) != (st.st_ino, st.st_mtime_ns, st.st_size):
-            retained += 1
-            continue
-        path.unlink()
-        removed += 1
-        saved_bytes += st.st_size
-        print('Deleted completed log: ' + path.name)
-    except (OSError, ValueError, AttributeError):
-        errors += 1
-        print('WARNING: log cleanup deferred for ' + path.name)
-print(f'Daily log cleanup: deleted={removed}, bytes_reclaimed={saved_bytes}, retained={retained}, errors={errors}')
-sys.exit(1 if errors else 0)
-DAILY_LOG_CLEANUP
-  then return 1; fi
-  stamp=$(mktemp "$BASE/.atgv-logs-cleaned-day.XXXXXXXX") || return 1
-  printf '%s\n' "$day" > "$stamp" && mv -fT -- "$stamp" "$marker" || { rm -f -- "$stamp"; return 1; }
-}
-case "${1:-}" in
-  --clean-logs) clean_daily_logs 1; exit $? ;;
-  ''|--build-full|--build-package|--test-projects|--run-projects)
-    clean_daily_logs 0 || launch_log 'WARNING: daily log cleanup incomplete; continuing.'
-    ;;
-esac
+# Legacy migration is explicit only: never reintroduce old logs into a fresh session.
+if [[ "$LAUNCH_MODE" == --consolidate-logs ]]; then consolidate_logs; exit $?; fi
 # Daily, narrowly scoped maintenance under the launcher lock. Never upgrade
 # the whole OS or mutate project manifests/lockfiles. A failure is visible but
 # must not prevent independent source tests or the ATGV release pipeline.
