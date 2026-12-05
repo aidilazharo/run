@@ -167,6 +167,13 @@ try:
         ('unsafe checkout or invalid origin',r'unsafe checkout|unexpected origin|invalid extension checkout'),
         ('preflight failure',r'preflight failed|preflight check failed'),
         ('test failure',r'tests? failed|test suite failed|assertionerror|assertion failed'),
+        ('daily extension regression failed',r'PRE_VERSION_EXTENSION_TEST_FAILED|FULL_TEST.*failed'),
+        ('daily library regression failed',r'PRE_VERSION_LIBRARY_TEST_FAILED'),
+        ('failed TAP test assertion',r'^\s*not ok\b|AssertionError|ERR_ASSERTION|^✖'),
+        ('Codex repair pushed; full validation still required',r'REPAIR_PUSH_SUCCESS|REPAIR PUSHED'),
+        ('focused tests passed',r'FOCUSED_TEST_PASSED'),
+        ('repair rejected or failed',r'REPAIR ERROR|REPAIR_REJECTED|FOCUSED_TEST_FAILED'),
+        ('verified local VSIX',r'Extension VSIX verified|VSIX_PRIORITY: verified extension artifacts saved locally'),
         ('VSIX packaging failure',r'VSIX.*(?:failed|failure)|packaging failed|vsce.*error'),
         ('dependency installation failure',r'npm ERR!|npm error|dependency installation failed'),
         ('build failure',r'build failed|compilation failed|compile error'),
@@ -181,7 +188,9 @@ try:
         prefix=(time_match[1]+' ') if time_match else ''
         exit_match=re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[ATGV launcher\] Exit status: (\d{1,3})',line)
         exact=re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[ATGV launcher\] ERROR: (Extension checkout is dirty; preserve local changes and resolve before running\.|Extension checkout has local commits or diverged; refusing automatic overwrite\.|Cannot fast-forward extension checkout\.|Extension checkout remains dirty after recovery; refusing to build\.|Tracked runner syntax validation failed\.|GitHub authentication preflight failed\.)',line)
-        if exit_match: safe.append(prefix+'Exit status: '+exit_match[1])
+        count=re.fullmatch(r'\s*(?:ℹ\s*)?(?:#\s*)?(tests|pass|fail|cancelled|skipped|todo)\s+(\d{1,8})\s*',line)
+        if count: safe.append(count[1]+': '+count[2])
+        elif exit_match: safe.append(prefix+'Exit status: '+exit_match[1])
         elif exact: safe.append(prefix+'ERROR: '+exact[1])
         else:
             found=[label for label,rx in signals if re.search(rx,line,re.I)]
@@ -252,25 +261,58 @@ process_error_reports(){
 # runner error with no valid receipt, attribute the orchestration failure
 # to the extension, not an unverified guess about library source.
 atgv_failure_context(){
-  python3 - "$LOGROOT" "$ACTIVE_SOURCE" <<'FAILURE_CONTEXT'
+  python3 - "$LOGROOT" "$ACTIVE_SOURCE" "$ATGV_RUN_STARTED_NS" "$ATGV_RUN_INVOCATION" <<'FAILURE_CONTEXT'
 import json,os,re,stat,sys
 from pathlib import Path
-root=Path(sys.argv[1]); fallback=sys.argv[2]
+root=Path(sys.argv[1]); fallback=sys.argv[2]; start=int(sys.argv[3]); invocation=sys.argv[4]
 rows=[]
 for p in root.glob('build-atgv-release-*.log.json'):
     try:
         st=p.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_size>65536: continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_size>65536 or st.st_mtime_ns<start: continue
         d=json.loads(p.read_text())
-        if d.get('schema')!=1 or d.get('log')!=p.name[:-5] or type(d.get('exit')) is not int or d['exit'] in (0,3,130,143): continue
+        name=p.name[:-5]
+        if not re.fullmatch(r'build-atgv-release-\d{8}-\d{6}-\d+-release\.log',name): continue
+        if d.get('schema')!=1 or d.get('log')!=name or type(d.get('exit')) is not int: continue
+        if d.get('invocation') not in (None,invocation): continue
         repo=d.get('repository',''); phase=d.get('phase',''); source=d.get('revision','')
         if repo not in ('aidilazharo/aiatech-assist','aidilazharo/tech-stacks-skills') or not re.fullmatch(r'[a-z][a-z-]{0,30}',phase): continue
         if d.get('revisionKind')!='source' or not re.fullmatch(r'[a-f0-9]{40}',source): source='unknown'
-        rows.append((st.st_mtime_ns,repo.split('/')[1],phase,source))
+        log=root/name; ls=log.lstat()
+        if not stat.S_ISREG(ls.st_mode) or ls.st_uid!=os.getuid() or ls.st_mtime_ns<start: continue
+        rows.append((st.st_mtime_ns,repo.split('/')[1],phase,source,d['exit'],name))
     except (OSError,ValueError,AttributeError,TypeError): continue
-if rows: print(*max(rows)[1:])
-else: print('aiatech-assist','runner',fallback if re.fullmatch(r'[a-f0-9]{40}',fallback) else 'unknown')
+# Select the latest receipt, including successful ones, so a later unrelated
+# runner failure cannot be attributed to an earlier failed/repaired attempt.
+if rows:
+    _,repo,phase,source,code,name=max(rows)
+    if code not in (0,3,130,143): print(repo,phase,source,name);sys.exit(0)
+print('aiatech-assist','runner',fallback if re.fullmatch(r'[a-f0-9]{40}',fallback) else 'unknown','-')
 FAILURE_CONTEXT
+}
+append_child_diagnostics(){
+  local out="$1" child="$2"
+  [[ "$child" != - ]] || return 0
+  python3 - "$LOGROOT" "$out" "$child" <<'CHILD_DIAGNOSTICS'
+import os,re,stat,sys
+from pathlib import Path
+root=Path(sys.argv[1]); out=Path(sys.argv[2]); name=sys.argv[3]
+if not re.fullmatch(r'build-atgv-release-\d{8}-\d{6}-\d+-release\.log',name): sys.exit(1)
+fd=os.open(root/name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+with os.fdopen(fd,'rb') as f:
+    st=os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid(): sys.exit(1)
+    # Preserve early failures as well as the final repair outcome.
+    limit=2*1024*1024
+    if st.st_size<=limit: raw=f.read(limit)
+    else:
+        raw=f.read(limit//2); f.seek(-limit//2,os.SEEK_END)
+        raw+=b'\n--- middle omitted from bounded child capture ---\n'+f.read(limit//2)
+with out.open('ab') as f:
+    f.write(b'\n--- PRIVATE CHILD BUILD DIAGNOSTICS ---\n')
+    f.write(raw)
+    f.write(b'\n--- END CHILD BUILD DIAGNOSTICS ---\n')
+CHILD_DIAGNOSTICS
 }
 # Remove only successful child logs/receipts. The failure log generated
 # above contains the full stage transcript; failed child diagnostics remain
@@ -1237,6 +1279,9 @@ case "${1:-}" in
   ''|--build-full|--build-package|--issues)
     if command -v gh >/dev/null; then auth_retry gh auth status --hostname github.com || fail 'GitHub authentication preflight failed.'; fi ;;
 esac
+# Correlate child receipts to this launch, not earlier retained failures.
+export ATGV_RUN_INVOCATION="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+ATGV_RUN_STARTED_NS="$(python3 -c 'import time; print(time.time_ns())')"
 # Never automatically replay a potentially side-effecting release pipeline.
 rc=0
 if (( AUTH_FALLBACK_USED )); then
@@ -1246,8 +1291,9 @@ else
 fi
 if (( rc != 0 )); then
   if (( rc != 130 && rc != 143 )); then
-    read -r error_repo error_phase error_source <<< "$(atgv_failure_context)"
+    read -r error_repo error_phase error_source child_log <<< "$(atgv_failure_context)"
     save_error "$error_repo" "$error_phase" "$rc" "$error_source" "$ACTIVE_OFFSET" || fail 'Cannot retain ATGV failure evidence.'
+    append_child_diagnostics "${SESSION_ERRORS[${#SESSION_ERRORS[@]}-1]}" "$child_log" || launch_log 'WARNING: child diagnostics unavailable; launcher evidence retained.'
     if [[ -z "$LAUNCH_MODE" ]]; then
       launch_log 'ATGV priority attempt failed; continuing independent project checks.'
       run_other_projects run
