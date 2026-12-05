@@ -262,7 +262,7 @@ PRUNE_OLD_LOGS
 # Native ATGV repairs run inside the release builder. The central helper handles
 # other project/launcher failures only after priority release and reporting work.
 dispatch_codex_repairs(){
-  (( ${#SESSION_ERRORS[@]} > 0 )) || return 0
+  [[ ${#SESSION_ERRORS[@]} -gt 0 || -d "$BASE/.run-codex-state" ]] || return 0
   case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full) ;; *) return 0 ;; esac
   local checkout="$LAUNCH_HOME/run" helper="$LAUNCH_HOME/run/server-improve-run.py" launcher="$LAUNCH_HOME/run/run.sh" release_lock="$BASE/.atgv-release.lock" expected
   [[ -d "$checkout" && ! -L "$checkout" && -O "$checkout" && -f "$helper" && ! -L "$helper" && -O "$helper" && -f "$launcher" && ! -L "$launcher" && -O "$launcher" ]] || { printf 'CODEX_DEFERRED: trusted central checkout missing.\n'; return 0; }
@@ -273,7 +273,11 @@ dispatch_codex_repairs(){
   (
     exec 7>>"$release_lock" || exit 1
     flock -n 7 || exit 0
-    python3 "$helper" --dispatch "$launcher" "$LOGROOT" "${SESSION_ERRORS[@]}"
+    # Reconcile only previously verified fixes; this does not invoke Codex.
+    python3 "$helper" --reconcile "$launcher" || exit 1
+    if (( ${#SESSION_ERRORS[@]} > 0 )); then
+      python3 "$helper" --dispatch "$launcher" "$LOGROOT" "${SESSION_ERRORS[@]}"
+    fi
   )
 }
 finish(){
