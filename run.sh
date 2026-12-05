@@ -463,6 +463,7 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --br-upload     Local BR document import and chunking test
   --health-only   Server, repositories and test module health
   --issues        Retry pending per-project GitHub error reports
+  --cleanup-branches Delete verified merged remote maintenance branches; preserve unmerged work
   --cleanup       Consolidate positively identified ATGV files from parent home
   --check         Validate fetched scripts without running builds
   --help          Show this menu
@@ -482,7 +483,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Capturing diagnostics; only failures produce persistent logs."
-case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
+case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup|--cleanup-branches) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
 [[ $# -le 1 ]] || fail 'Unexpected arguments.'
 for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
@@ -785,6 +786,138 @@ auth_retry(){
 project_git(){
   timeout --kill-after=10s 300s git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
 }
+# Main-only maintenance: remove verified merged remote feature/fix branches.
+# Do not create PRs, delete open PR branches, or discard unmerged commits.
+cleanup_remote_branches(){
+  python3 - "$BASE" <<'BRANCH_CLEANUP'
+import datetime as dt
+import json, re, subprocess, sys, tempfile
+from urllib.parse import quote, urlencode
+projects=('aiatech-assist','tech-stacks-skills','esports','schoolday','phd','run')
+disposable=re.compile(r'(?:feature|fix|bugfix|chore|codex|hotfix)/[A-Za-z0-9._/-]+')
+now=dt.datetime.now(dt.timezone.utc)
+
+class Failure(Exception):
+    pass
+
+def call(args,cwd=None):
+    try:
+        p=subprocess.run(args,cwd=cwd,text=True,capture_output=True,timeout=60)
+    except (OSError,subprocess.TimeoutExpired):
+        raise Failure('command unavailable or timed out')
+    if p.returncode:
+        if re.search(r'(?i)HTTP\s*(?:401|403)\b|bad credentials|authentication failed|not authenticated|resource not accessible|permission denied|not logged into any GitHub hosts|GH_TOKEN environment variable|returned error: (?:401|403)',p.stderr):
+            print('HTTP 403: branch maintenance authentication/permission failure',flush=True)
+            raise SystemExit(77)
+        raise Failure('remote verification or leased deletion failed')
+    return p.stdout
+
+def api(repo,suffix,params=None):
+    endpoint='repos/aidilazharo/'+repo+suffix
+    if params: endpoint+='?'+urlencode(params)
+    return json.loads(call(['gh','api','-H','Accept: application/vnd.github+json',endpoint]))
+
+def pages(repo,suffix,params=None):
+    for page in range(1,101):
+        batch=api(repo,suffix,dict(params or {},per_page=100,page=page))
+        if not isinstance(batch,list): raise Failure('invalid paginated response')
+        yield from batch
+        if len(batch)<100: return
+    raise Failure('pagination limit reached')
+
+def valid(s):
+    return isinstance(s,str) and re.fullmatch(r'[0-9a-f]{40}',s) is not None
+
+def contains(repo,ancestor,main):
+    if not valid(ancestor) or not valid(main): return False
+    if ancestor==main: return True
+    result=api(repo,'/compare/'+ancestor+'...'+main)
+    return result.get('status') in ('ahead','identical') and result.get('merge_base_commit',{}).get('sha')==ancestor
+
+def has_open_pr(repo,branch):
+    return any(pages(repo,'/pulls',{'state':'open','head':'aidilazharo:'+branch})) or any(pages(repo,'/pulls',{'state':'open','base':branch}))
+
+def integrated(repo,branch,tip,main):
+    if contains(repo,tip,main): return True
+    # Squash and rebase merges require an exact PR head and reachable merge SHA.
+    for pr in pages(repo,'/pulls',{'state':'closed','head':'aidilazharo:'+branch,'base':'main'}):
+        if not pr.get('merged_at') or pr.get('head',{}).get('sha')!=tip: continue
+        if (pr.get('head',{}).get('repo') or {}).get('full_name')!='aidilazharo/'+repo: continue
+        if contains(repo,pr.get('merge_commit_sha'),main): return True
+    return False
+
+def branch_info(repo,branch):
+    info=api(repo,'/branches/'+quote(branch,safe=''))
+    if info.get('name')!=branch or not valid(info.get('commit',{}).get('sha')):
+        raise Failure('invalid branch response')
+    return info
+
+def clean(repo,work):
+    if api(repo,'').get('default_branch')!='main':
+        print(repo+': non-main default; all branches preserved.',flush=True)
+        return
+    for item in list(pages(repo,'/branches')):
+        name=item.get('name','')
+        if not isinstance(name,str) or not disposable.fullmatch(name) or item.get('protected') is not False: continue
+        tip=item.get('commit',{}).get('sha')
+        if not valid(tip): raise Failure('invalid branch tip')
+        if has_open_pr(repo,name):
+            print(repo+': preserved open-PR branch '+name,flush=True)
+            continue
+        main=branch_info(repo,'main')['commit']['sha']
+        if not integrated(repo,name,tip,main):
+            date=api(repo,'/commits/'+tip).get('commit',{}).get('committer',{}).get('date','')
+            try: age=now-dt.datetime.fromisoformat(date.replace('Z','+00:00'))
+            except (ValueError,TypeError,AttributeError): age=dt.timedelta(0)
+            if age>=dt.timedelta(hours=24):
+                print(repo+': stale unmerged branch requires review; preserved '+name,flush=True)
+            continue
+        # Verify latest protection, tip, PRs and main immediately before deletion.
+        fresh=branch_info(repo,name)
+        if fresh.get('protected') is not False or fresh['commit']['sha']!=tip or has_open_pr(repo,name):
+            print(repo+': changed or protected branch preserved '+name,flush=True)
+            continue
+        current_main=branch_info(repo,'main')['commit']['sha']
+        if main!=current_main and not integrated(repo,name,tip,current_main): continue
+        ref='refs/heads/'+name
+        call(['git','-c','core.hooksPath=/dev/null','push','--force-with-lease='+ref+':'+tip,
+              'https://github.com/aidilazharo/'+repo+'.git',':'+ref],cwd=work)
+        print(repo+': deleted verified merged branch '+name,flush=True)
+
+failed=False
+with tempfile.TemporaryDirectory(prefix='.branch-cleanup-',dir=sys.argv[1]) as work:
+    call(['git','init','--bare',work])
+    for repo in projects:
+        try: clean(repo,work)
+        except (Failure,ValueError,TypeError,AttributeError,KeyError):
+            print(repo+': branch maintenance deferred; no unverified deletion.',flush=True)
+            failed=True
+sys.exit(1 if failed else 0)
+BRANCH_CLEANUP
+}
+run_branch_maintenance(){
+  local day marker rc=0
+  day=$(TZ=Asia/Kuala_Lumpur date '+%F') || return 1
+  marker="$BASE/.run-last-branch-cleanup-day"
+  [[ ! -L "$marker" && ( ! -e "$marker" || ( -f "$marker" && -O "$marker" ) ) ]] || return 1
+  if [[ "$LAUNCH_MODE" != --cleanup-branches && -f "$marker" && "$(cat "$marker")" == "$day" ]]; then return 0; fi
+  command -v gh >/dev/null || return 1
+  (
+    exec 7>>"$release_lock" || exit 1
+    flock -n 7 || exit 2
+    cleanup_remote_branches 2>&1 | log_stream || rc=$?
+    if (( rc == 77 )); then
+      rc=0
+      (load_credentials && cleanup_remote_branches 2>&1 | log_stream) || rc=$?
+    fi
+    (( rc == 0 )) || exit "$rc"
+    local checkpoint
+    checkpoint=$(mktemp "$BASE/.branch-cleanup-day.XXXXXXXX") || exit 1
+    if ! printf '%s\n' "$day" > "$checkpoint" || ! mv -fT -- "$checkpoint" "$marker"; then
+      rm -f -- "$checkpoint"; exit 1
+    fi
+  ) || return $?
+}
 # Finite CI-style checks only. Development server-runner.sh scripts intentionally
 # start long-lived servers and are never invoked by this scheduled launcher.
 run_project(){
@@ -947,7 +1080,24 @@ run_other_projects(){
   done
   if (( module_rc != 0 )); then project_rc=1; fi
   launch_log "Project checks exit status: $project_rc"
+  if [[ -z "$LAUNCH_MODE" ]]; then
+    begin_stage run branch-maintenance
+    local branch_rc=0
+    run_branch_maintenance || branch_rc=$?
+    if (( branch_rc != 0 && branch_rc != 2 )); then
+      launch_log 'ERROR: remote branch maintenance incomplete; retry next cycle.'
+      save_error run branch-maintenance "$branch_rc" unknown "$ACTIVE_OFFSET" || return 1
+    fi
+  fi
 }
+if [[ "$LAUNCH_MODE" == --cleanup-branches ]]; then
+  begin_stage run branch-maintenance
+  rc=0
+  run_branch_maintenance || rc=$?
+  if (( rc == 2 )); then SKIPPED=1; rc=0; fi
+  if (( rc != 0 )); then launch_log 'ERROR: remote branch maintenance incomplete.'; fi
+  exit "$rc"
+fi
 case "$LAUNCH_MODE" in
   --projects|--sync-projects|--run-projects|--test-projects|--health-only)
     action=check
