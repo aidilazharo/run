@@ -99,61 +99,144 @@ report_once(){
 import hashlib,json,os,re,stat,subprocess,sys
 from pathlib import Path
 p=Path(sys.argv[1])
-pattern=r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--\d{8}T\d{6}Z-[A-Za-z0-9]+\.log'
+pattern=r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--(\d{8}T\d{6}Z)-[A-Za-z0-9]+\.log'
 try:
-    st=p.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid(): sys.exit(1)
     match=re.fullmatch(pattern,p.name)
     if not match: sys.exit(1)
-    project,phase,code,source=match.groups()
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid(): sys.exit(1)
+        limit=2*1024*1024
+        truncated=st.st_size>limit
+        if truncated: f.seek(st.st_size-limit)
+        raw=f.read(limit)
+    lines=raw.decode('utf-8','replace').splitlines()
+    project,phase,code,source,stamp=match.groups()
     repo='aidilazharo/'+project
     fingerprint=hashlib.sha256(('|'.join((repo,phase,code,source))).encode()).hexdigest()[:20]
     title=project+' server '+phase+' failure ['+fingerprint+']'
     marker='<!-- RUN-SERVER-ERROR-V1 '+fingerprint+' -->'
-    def gh(*args):
+    def gh(*args,input_text=None):
         try:
-            r=subprocess.run(['gh',*args],capture_output=True,text=True,timeout=60)
+            r=subprocess.run(['gh',*args],input=input_text,capture_output=True,text=True,timeout=60)
         except (OSError,subprocess.TimeoutExpired): sys.exit(1)
         if r.returncode:
             if re.search(r'(?i)HTTP\s*(?:401|403)\b|bad credentials|not logged into any GitHub hosts|not authenticated|authentication failed|GH_TOKEN environment variable|resource not accessible|permission denied',r.stderr): sys.exit(77)
             sys.exit(1)
         return r.stdout.strip()
-    # Read existing open issues before every creation/retry. No raw diagnostics,
-    # source snippets, server paths, BR data, or tokens are included in the body.
-    rows=json.loads(gh('issue','list','--repo',repo,'--state','open','--limit','1000','--json','number,title,body'))
-    number=next((r['number'] for r in rows if r.get('title')==title and str(r.get('body','')).startswith(marker+'\n') and type(r.get('number')) is int and r['number']>0),None)
-    if number:
-        url='https://github.com/'+repo+'/issues/'+str(number)
-    else:
+    # Reuse verified acknowledgements for retained historical errors.
+    number=None
+    for line in reversed(lines):
+        ack=re.fullmatch(r'RUN_ERROR_ISSUE https://github\.com/'+re.escape(repo)+r'/issues/([1-9]\d*)',line)
+        if ack:
+            prior=json.loads(gh('issue','view',ack[1],'--repo',repo,'--json','number,title,body'))
+            if prior.get('number')==int(ack[1]) and prior.get('title')==title and str(prior.get('body','')).startswith(marker+'\n'):
+                number=prior['number']
+                break
+    if number is None:
+        rows=json.loads(gh('issue','list','--repo',repo,'--state','open','--limit','1000','--json','number,title,body'))
+        number=next((r['number'] for r in rows if r.get('title')==title and str(r.get('body','')).startswith(marker+'\n') and type(r.get('number')) is int and r['number']>0),None)
+    if number is None:
         body='\n'.join((marker,'Automated server failure report.',
              'Repository: '+repo,'Phase: '+phase,'Exit code: '+code,'Source revision: '+source,
              'Fingerprint: '+fingerprint,
-             'The full error log remains private on the server. Reproduce the failure before proposing or closing a fix.'))
+             'Sanitized error-log evidence is attached as an issue artifact when available. Raw diagnostics remain private on the server. Reproduce the failure before proposing or closing a fix.'))
         url=gh('issue','create','--repo',repo,'--title',title,'--body',body)
-    if not re.fullmatch(r'https://github\.com/'+re.escape(repo)+r'/issues/[1-9]\d*',url): sys.exit(1)
-    print(url)
+        created=re.fullmatch(r'https://github\.com/'+re.escape(repo)+r'/issues/([1-9]\d*)',url)
+        if not created: sys.exit(1)
+        number=int(created[1])
+    url='https://github.com/'+repo+'/issues/'+str(number)
+    # Issue artifacts inherit issue visibility. Only fixed diagnostic messages
+    # and validated timestamps/numbers may leave the server.
+    signals=(
+        ('dirty extension checkout',r'extension checkout is dirty|checkout remains dirty|working tree.*dirty'),
+        ('local commits or divergence',r'local commits or diverged|fast-forward refused|not possible to fast-forward'),
+        ('unfinished Git operation',r'unfinished Git operation|unmerged paths'),
+        ('recovery stash failure',r'cannot stash extension changes|recovery stash missing|recovery stash base mismatch'),
+        ('remote authentication or permission failure',r'HTTP\s*(?:401|403)\b|bad credentials|authentication failed|not authenticated|resource not accessible'),
+        ('network resolution failure',r'could not resolve host|ENOTFOUND|EAI_AGAIN'),
+        ('network timeout',r'connection timed out|operation timed out|operation timeout|exit status: 124'),
+        ('repository fetch or clone failed',r'fetch failed|clone failed'),
+        ('missing executable or dependency',r'command not found|required command missing|missing command|no module named pip|ensurepip is not available'),
+        ('missing file',r'ENOENT|no such file or directory'),
+        ('local permission failure',r'permission denied|EACCES'),
+        ('storage exhausted',r'no space left on device|ENOSPC'),
+        ('memory exhausted',r'out of memory|heap limit|oom-kill'),
+        ('runner integrity or syntax failure',r'runner differs from trusted main|runner syntax validation failed|runner differs from committed main'),
+        ('unsafe checkout or invalid origin',r'unsafe checkout|unexpected origin|invalid extension checkout'),
+        ('preflight failure',r'preflight failed|preflight check failed'),
+        ('test failure',r'tests? failed|test suite failed|assertionerror|assertion failed'),
+        ('VSIX packaging failure',r'VSIX.*(?:failed|failure)|packaging failed|vsce.*error'),
+        ('dependency installation failure',r'npm ERR!|npm error|dependency installation failed'),
+        ('build failure',r'build failed|compilation failed|compile error'),
+        ('invalid JSON',r'invalid JSON|JSONDecodeError'),
+        ('Python exception',r'Traceback \(most recent call last\)'),
+    )
+    safe=[]
+    withheld=0
+    for line in lines:
+        if line.startswith(('Repository: ','Phase: ','Exit: ','Source: ','RUN_ERROR_ISSUE ','RUN_ERROR_ARTIFACT ')): continue
+        time_match=re.match(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s',line)
+        prefix=(time_match[1]+' ') if time_match else ''
+        exit_match=re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[ATGV launcher\] Exit status: (\d{1,3})',line)
+        exact=re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[ATGV launcher\] ERROR: (Extension checkout is dirty; preserve local changes and resolve before running\.|Extension checkout has local commits or diverged; refusing automatic overwrite\.|Cannot fast-forward extension checkout\.|Extension checkout remains dirty after recovery; refusing to build\.|Tracked runner syntax validation failed\.|GitHub authentication preflight failed\.)',line)
+        if exit_match: safe.append(prefix+'Exit status: '+exit_match[1])
+        elif exact: safe.append(prefix+'ERROR: '+exact[1])
+        else:
+            found=[label for label,rx in signals if re.search(rx,line,re.I)]
+            if found: safe.append(prefix+'Diagnostic: '+', '.join(found))
+            if line.strip(): withheld+=1
+    if not safe: safe=['No recognized safe diagnostic lines; inspect the original server log.']
+    artifact_name='Error log '+stamp+' '+hashlib.sha256(p.name.encode()).hexdigest()[:12]+'.log'
+    artifact_body='\n'.join([
+        '# Sanitized server error log','',
+        'Repository: '+repo,'Phase: '+phase,'Exit code: '+code,
+        'Source revision: '+source,'Fingerprint: '+fingerprint,'UTC: '+stamp,
+        '', '~~~text',*safe[-200:],'~~~','',
+        'Unapproved log lines withheld: '+str(withheld)+'.',
+        'Input tail limited to 2 MiB: '+('yes' if truncated else 'no')+'.',
+        'Only the latest 200 safe diagnostic lines are shown. Raw log remains local.'
+    ])
+    endpoint='repos/'+repo+'/issues/'+str(number)+'/artifacts'
+    headers=('-H','Accept: application/vnd.github+json','-H','X-GitHub-Api-Version: 2026-03-10')
+    artifact=None
+    # Deterministic names avoid duplicate uploads after timeout/retry.
+    for page in range(1,101):
+        artifacts=json.loads(gh('api',*headers,endpoint+'?per_page=100&page='+str(page)))
+        if not isinstance(artifacts,list): sys.exit(1)
+        artifact=next((a for a in artifacts if a.get('name')==artifact_name and a.get('type')=='generic' and type(a.get('number')) is int and a['number']>0),None)
+        if artifact is not None or len(artifacts)<100: break
+    else: sys.exit(1)
+    if artifact is None:
+        artifact=json.loads(gh('api',*headers,'--method','POST',endpoint,'--input','-',input_text=json.dumps({'type':'generic','name':artifact_name,'body':artifact_body})))
+    if artifact.get('name')!=artifact_name or artifact.get('type')!='generic' or type(artifact.get('number')) is not int or artifact['number']<1: sys.exit(1)
+    print(url+' '+url+'/artifacts/'+str(artifact['number']))
 except (OSError,ValueError,TypeError,KeyError,AttributeError): sys.exit(1)
 REPORT_ERROR
 }
 report_error(){
-  local file="$1" url rc=0 project
+  local file="$1" result url artifact rc=0 project
   [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
   project="${file##*/}"; project="${project#error-}"; project="${project%%--*}"
   case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) return 1 ;; esac
-  # Acknowledged errors remain local evidence until retention or explicit cleanup.
-  if grep -Eq "^RUN_ERROR_ISSUE https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$" "$file"; then return 0; fi
-  url=$(report_once "$file") || rc=$?
+  # Previously acknowledged issues without artifacts are retried while retained.
+  if grep -Eq "^RUN_ERROR_ARTIFACT https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*/artifacts/[1-9][0-9]*$" "$file"; then return 0; fi
+  result=$(report_once "$file") || rc=$?
   if (( rc == 77 )); then
     rc=0
-    # Only explicit GitHub authentication/permission errors enable dotenv.
-    url=$( (load_credentials >&2 && report_once "$file") ) || rc=$?
+    result=$( (load_credentials >&2 && report_once "$file") ) || rc=$?
   fi
-  if (( rc != 0 )) || [[ ! "$url" =~ ^https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$ ]]; then
-    printf 'GitHub issue submission deferred for %s; local error retained.\n' "$project" >&2
+  read -r url artifact <<< "$result"
+  if (( rc != 0 )) || [[ ! "$url" =~ ^https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$ ]] || [[ "$artifact" != "$url"/artifacts/* || ! "$artifact" =~ /artifacts/[1-9][0-9]*$ ]]; then
+    printf 'GitHub issue or log artifact submission deferred for %s; local error retained for retry.\n' "$project" >&2
     return 1
   fi
-  printf 'RUN_ERROR_ISSUE %s\n' "$url" >> "$file" || return 1
-  printf 'GitHub error issue: %s\n' "$url"
+  if ! grep -Fxq "RUN_ERROR_ISSUE $url" "$file"; then
+    printf 'RUN_ERROR_ISSUE %s\n' "$url" >> "$file" || return 1
+  fi
+  printf 'RUN_ERROR_ARTIFACT %s\n' "$artifact" >> "$file" || return 1
+  printf 'GitHub error issue: %s\nGitHub error log artifact: %s\n' "$url" "$artifact"
 }
 process_error_reports(){
   local file rc=0
