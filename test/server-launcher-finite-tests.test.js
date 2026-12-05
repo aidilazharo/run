@@ -93,3 +93,22 @@ test('launcher has one copy of every embedded program and valid Python syntax', 
  }
  assert.equal(s.split('check_project(){').length,2);
 });
+
+test('checkout and standalone launchers resolve the same server home and shared lock', {skip:process.platform==='win32'},()=>{
+ const os=require('node:os');
+ const home=fs.mkdtempSync(path.join(os.tmpdir(),'atgv-launch-home-'));
+ try{
+  const checkout=path.join(home,'run');
+  fs.mkdirSync(checkout);
+  fs.mkdirSync(path.join(home,'extension-library'));
+  for(const script of [path.join(checkout,'run.sh'),path.join(home,'run.sh')]){
+   fs.writeFileSync(script,s,{mode:0o700});
+   const result=cp.spawnSync('bash',[script,'--clean-logs'],{cwd:checkout,env:{...process.env,HOME:home},encoding:'utf8',timeout:20000});
+   assert.equal(result.status,0,(result.stdout||'')+(result.stderr||'')+String(result.error||''));
+   assert.ok(result.stdout.includes(path.join(home,'logs','run-')));
+   assert.ok(fs.existsSync(path.join(home,'extension-library','.atgv-launcher.lock')));
+   assert.ok(!fs.existsSync(path.join(checkout,'logs')));
+   assert.ok(!fs.existsSync(path.join(checkout,'extension-library')));
+  }
+ }finally{fs.rmSync(home,{recursive:true,force:true});}
+});

@@ -1,6 +1,6 @@
 # Dedicated Linux ATGV server
 
-Install `run.sh` from this independent repository as `~/run.sh` (`/root/run.sh` for root) (outside both Git checkouts). It fetches the trusted extension main revision, validates and atomically updates `server-runner.sh`, then executes pinned modules. Existing cron invocations with no arguments retain scheduled release behavior.
+Run `run.sh` from the independent checkout `~/run/run.sh` (`/root/run/run.sh` for root), or install it as `~/run.sh`. Both use the account's home directory for all operational paths regardless of script location. It fetches the trusted extension main revision, validates and atomically updates `server-runner.sh`, then executes pinned modules. Existing cron invocations with no arguments retain scheduled release behavior.
 
 | Command | Purpose |
 |---|---|
@@ -23,7 +23,7 @@ Existing scheduled release behavior remains dedicated-checkout-only and may disc
 
 ## Migration from the previous layout
 
-Stop scheduled runs, replace the home launcher with the current source copy, move the old credentials directory only if the new destination does not exist, and update cron to call `~/run.sh` (use an absolute path in cron). Preserve existing credentials on conflict. Do not leave old scheduled launchers enabled. The canonical home launcher and credentials are excluded from cleanup. Legacy copies are reported for manual review.
+Stop scheduled runs, replace the home launcher with the current source copy, move the old credentials directory only if the new destination does not exist, and update cron to call either `~/run/run.sh` or `~/run.sh` (use an absolute path in cron, not both). Preserve existing credentials on conflict. Do not leave old scheduled launchers enabled. The canonical home launcher and credentials are excluded from cleanup. Legacy copies are reported for manual review.
 
 ## Sibling project checkouts
 

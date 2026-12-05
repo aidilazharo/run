@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Independent server launcher from aidilazharo/run. Install as ~/run.sh (for root: /root/run.sh).
+# Independent server launcher from aidilazharo/run. Run from ~/run/run.sh or ~/run.sh.
 set -euo pipefail
 umask 077
 export GIT_TERMINAL_PROMPT=0
 export PATH="${HOME:-/nonexistent}/.local/bin:${HOME:-/nonexistent}/.npm-global/bin:${HOME:-/nonexistent}/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}:/usr/local/bin:/usr/bin:/bin"
-LAUNCH_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+LAUNCH_HOME="$(cd -- "${HOME:?HOME required}" && pwd -P)"
 BASE="$LAUNCH_HOME/extension-library"
 REPO="$BASE/aiatech-assist"
 LOCK="$BASE/.atgv-launcher.lock"
@@ -43,7 +43,7 @@ with open(sys.argv[1],"a",encoding="utf-8") as log:
 ' "$LAUNCH_LOG"
 }
 usage(){ cat <<'EOF'
-Usage: ~/run.sh [MODE]
+Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   (none)          Check main revisions; test/build only new or unverified source
   --update-modules Refresh required build tools only (force daily maintenance)
   --clean-logs     Delete eligible completed logs from previous Malaysian days
@@ -70,7 +70,6 @@ for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find;
 mkdir -p -- "$LOGROOT"
 [[ -d "$LOGROOT" && -O "$LOGROOT" ]] || fail 'Logs directory must be owned by the launcher.'
 chmod 700 -- "$LOGROOT"
-[[ "$LAUNCH_HOME" == "$(cd -- "${HOME:?HOME required}" && pwd -P)" ]] || fail 'Install run.sh directly in the server home directory.'
 # One durable server log root for all subprocesses; npm console output is
 # captured by log_stream, so disable its separate persistent debug files.
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
@@ -81,7 +80,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Session log: $LAUNCH_LOG"
-[[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory. Install run.sh in its parent directory."
+[[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory under the server home."
 [[ ! -L "$LOCK" && ( ! -e "$LOCK" || ( -f "$LOCK" && -O "$LOCK" ) ) ]] || fail 'Unsafe launcher lock.'
 exec 9>>"$LOCK"
 if ! flock -n 9; then launch_log 'Already running; skipped.'; exit 0; fi
@@ -106,7 +105,7 @@ import sys
 home, root = map(Path, sys.argv[1:])
 base = home / 'extension-library'
 projects = [home / name / name for name in ('esports', 'phd', 'schoolday')]
-checkouts = [base / 'aiatech-assist', base / 'tech-stacks-skills', *projects]
+checkouts = [base / 'aiatech-assist', base / 'tech-stacks-skills', home / 'run', *projects]
 sources = [base / 'logs', home / 'test-logs']
 for checkout in checkouts:
     sources.extend([checkout / 'logs', checkout / 'test-logs'])
