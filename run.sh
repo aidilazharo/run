@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Independent server launcher from aidilazharo/run. Run from ~/run/run.sh or ~/run.sh.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 export GIT_TERMINAL_PROMPT=0
 export PATH="${HOME:-/nonexistent}/.local/bin:${HOME:-/nonexistent}/.npm-global/bin:${HOME:-/nonexistent}/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}:/usr/local/bin:/usr/bin:/bin"
@@ -19,13 +19,22 @@ ACTIVE_SOURCE=unknown
 ACTIVE_OFFSET=0
 FINAL_RECORDED=0
 REPORT_RC=0
+HAVE_LOCK=0
+SKIPPED=0
 launch_log(){
   local line
   line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') [ATGV launcher] $*"
   printf '%s\n' "$line"
-  if [[ -n "$LAUNCH_LOG" ]]; then printf '%s\n' "$line" >> "$LAUNCH_LOG"; fi
+  if [[ -n "$LAUNCH_LOG" ]]; then printf '%s\n' "$line" >> "$LAUNCH_LOG" || return 1; fi
 }
-fail(){ launch_log "ERROR: $*" >&2; exit 1; }
+fail(){ launch_log "ERROR: $*" >&2 || true; exit 1; }
+# Record unexpected Bash failures without logging command arguments (which
+# could contain secrets). Normal handled failures use their stage transcript.
+unexpected_error(){
+  local code="$1" line="$2"
+  launch_log "ERROR: command failed at line $line (exit $code)" >&2 || true
+  return 0
+}
 # One error file per failing repository/phase. The filename is controlled
 # metadata; the private diagnostic content never goes to GitHub.
 begin_stage(){
@@ -91,7 +100,7 @@ report_error(){
   [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
   project="${file##*/}"; project="${project#error-}"; project="${project%%--*}"
   case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) return 1 ;; esac
-  # An acknowledged error can be deleted at the next normal session start.
+  # Acknowledged errors remain local evidence until explicitly cleared.
   if grep -Eq "^RUN_ERROR_ISSUE https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*$" "$file"; then return 0; fi
   url=$(report_once "$file") || rc=$?
   if (( rc == 77 )); then
@@ -111,10 +120,7 @@ process_error_reports(){
   shopt -s nullglob
   for file in "$LOGROOT"/error-*.log; do
     [[ -f "$file" && ! -L "$file" && -O "$file" ]] || continue
-    if report_error "$file"; then
-      if [[ "${1:-}" == clear ]]; then rm -f -- "$file" || rc=1; fi
-    else rc=1
-    fi
+    report_error "$file" || rc=1
   done
   shopt -u nullglob
   return "$rc"
@@ -151,7 +157,7 @@ prune_success(){
 import json,os,re,stat,sys
 from pathlib import Path
 root=Path(sys.argv[1])
-pattern=re.compile(r'(?:server-(?:full|package|headless|br|auto)-\d{8}T\d{6}Z-[A-Za-z0-9]+|build-atgv-release-\d{8}-\d{6}-\d+-release)\.log')
+pattern=re.compile(r'(?:server-(?:full|package|headless|br|auto|health|cleanup)-\d{8}T\d{6}Z-[A-Za-z0-9]+|build-atgv-release-\d{8}-\d{6}-\d+-release)\.log')
 def safe(p):
     st=p.lstat()
     return stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
@@ -170,23 +176,39 @@ PRUNE_SUCCESS
 }
 finish(){
   local rc="$1"
-  trap - EXIT
+  trap - EXIT ERR
   set +e
   if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
-  launch_log "Exit status: $rc"
-  if [[ -n "$LAUNCH_LOG" && -f "$LAUNCH_LOG" ]]; then
+  launch_log "Exit status: $rc" || true
+  if [[ -n "$LAUNCH_LOG" && -f "$LAUNCH_LOG" && ! -L "$LAUNCH_LOG" ]]; then
+    # Save the error before any cleanup or network request. Startup errors
+    # are saved even if the shared lock was never acquired.
     if (( rc != 0 && rc != 130 && rc != 143 && FINAL_RECORDED == 0 )); then
       if ! save_error "$ACTIVE_REPO" "$ACTIVE_PHASE" "$rc" "$ACTIVE_SOURCE" "$ACTIVE_OFFSET"; then
         printf 'Could not save structured failure; private capture retained: %s\n' "$LAUNCH_LOG" >&2
-        process_error_reports keep || true
         return "$rc"
       fi
     fi
-    prune_success || true
-    rm -f -- "$LAUNCH_LOG"
+    if (( HAVE_LOCK && ! SKIPPED )); then prune_success || true; fi
+    rm -f -- "$LAUNCH_LOG" || true
+    LAUNCH_LOG=''
   fi
-  process_error_reports keep || true
+  # Do not retry reports on normal lock-contention exits. Serialize issue
+  # reporting for startup failures too, using a separate nonblocking lock.
+  if (( ! SKIPPED )) && [[ "$LAUNCH_MODE" != --clean-logs && "$LAUNCH_MODE" != --issues ]] &&
+     command -v flock >/dev/null && [[ -d "$LOGROOT" && ! -L "$LOGROOT" && -O "$LOGROOT" ]]; then
+    report_pending_locked || true
+  fi
   return "$rc"
+}
+report_pending_locked(){
+  local issue_lock="$LAUNCH_HOME/.run-error-report.lock"
+  [[ ! -L "$issue_lock" && ( ! -e "$issue_lock" || ( -f "$issue_lock" && -O "$issue_lock" ) ) ]] || return 1
+  (
+    exec 6>>"$issue_lock"
+    flock -n 6 || exit 0
+    process_error_reports keep
+  )
 }
 # Capture console output without recording configured secrets. Detailed
 # build/test logs remain the authoritative issue-linked evidence.
@@ -250,53 +272,66 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --help          Show this menu
 EOF
 }
-case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup) ;; --help|-h) usage; exit 0 ;; *) usage >&2; exit 2 ;; esac
-[[ $# -le 1 ]] || fail 'Unexpected arguments.'
-for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
-[[ ! -L "$LOGROOT" ]] || fail 'Unsafe logs directory symlink.'
-mkdir -p -- "$LOGROOT"
+# Initialize the private capture before checking runtime dependencies,
+# checkout paths or locks. This ensures early failures are logged too.
+case "${1:-}" in --help|-h) usage; exit 0 ;; esac
+[[ ! -L "$LOGROOT" ]] || fail 'Unsafe logs directory symlink; cannot write local diagnostics.'
+mkdir -p -- "$LOGROOT" || fail 'Cannot create logs directory.'
 [[ -d "$LOGROOT" && -O "$LOGROOT" ]] || fail 'Logs directory must be owned by the launcher.'
-chmod 700 -- "$LOGROOT"
-# One durable server log root for all subprocesses; npm console output is
-# captured by log_stream, so disable its separate persistent debug files.
-export ATGV_SERVER_LOG_ROOT="$LOGROOT"
-export npm_config_logs_max=0 NPM_CONFIG_LOGS_MAX=0
-# Acquire the shared lock before creating or removing any session logs.
-[[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory under the server home."
-[[ ! -L "$LOCK" && ( ! -e "$LOCK" || ( -f "$LOCK" && -O "$LOCK" ) ) ]] || fail 'Unsafe launcher lock.'
-exec 9>>"$LOCK"
-if ! flock -n 9; then launch_log 'Already running; skipped.'; exit 0; fi
-# Protect a standalone release build as well as other launcher sessions.
-release_lock="$BASE/.atgv-release.lock"
-[[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || fail 'Unsafe release lock.'
-exec 7>>"$release_lock"
-if ! flock -n 7; then launch_log 'Existing release build running; skipped.'; exit 0; fi
-# Submit unsent previous error files before clearing logs. An unavailable
-# GitHub must not cause loss of the only pending failure evidence.
-case "$LAUNCH_MODE" in
-  --clean-logs)
-    find "$LOGROOT" -xdev -type f -delete || fail 'Cannot clear previous logs.'
-    ;;
-  --issues)
-    rc=0; process_error_reports keep || rc=$?
-    exit "$rc"
-    ;;
-  --consolidate-logs|--cleanup) ;;
-  *)
-    process_error_reports clear || true
-    find "$LOGROOT" -xdev -type f ! -name 'error-*.log' -delete || fail 'Cannot clear previous logs; processing not started.'
-    ;;
-esac
-flock -u 7
-exec 7>&-
-if [[ "$LAUNCH_MODE" == --clean-logs ]]; then exit 0; fi
-# Use temporary private capture; successful or skipped runs keep no transcript.
-LAUNCH_LOG="$(mktemp "$LOGROOT/.run-session-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
+chmod 700 -- "$LOGROOT" || fail 'Cannot protect logs directory.'
+LAUNCH_LOG="$(mktemp "$LOGROOT/.run-session-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")" || fail 'Cannot allocate private diagnostic capture.'
 trap 'finish "$?"' EXIT
+trap 'unexpected_error "$?" "$LINENO"' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Capturing diagnostics; only failures produce persistent logs."
+case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
+[[ $# -le 1 ]] || fail 'Unexpected arguments.'
+for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
+export ATGV_SERVER_LOG_ROOT="$LOGROOT"
+export npm_config_logs_max=0 NPM_CONFIG_LOGS_MAX=0
+[[ -d "$BASE" && ! -L "$BASE" && -O "$BASE" ]] || fail "Missing or unsafe extension-library directory under the server home."
+[[ ! -L "$LOCK" && ( ! -e "$LOCK" || ( -f "$LOCK" && -O "$LOCK" ) ) ]] || fail 'Unsafe launcher lock.'
+exec 9>>"$LOCK" || fail 'Cannot open launcher lock.'
+if ! flock -n 9; then
+  SKIPPED=1
+  launch_log 'Already running; skipped.'
+  exit 0
+fi
+HAVE_LOCK=1
+release_lock="$BASE/.atgv-release.lock"
+[[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || fail 'Unsafe release lock.'
+exec 7>>"$release_lock" || fail 'Cannot open release lock.'
+if ! flock -n 7; then
+  SKIPPED=1
+  launch_log 'Existing release build running; skipped.'
+  exit 0
+fi
+# Never remove error files on a normal run, whether submitted or not.
+# Explicit --clean-logs remains the operator's opt-in to delete history.
+# Avoid removing other invocations' temporary startup captures.
+case "$LAUNCH_MODE" in
+  --clean-logs)
+    find "$LOGROOT" -xdev -type f ! -name '.run-session-*' -delete || fail 'Cannot clear previous logs.'
+    exit 0
+    ;;
+  --issues)
+    rc=0; report_pending_locked || rc=$?
+    if (( rc != 0 )); then launch_log 'ERROR: GitHub issue reporting incomplete; local errors retained.'; fi
+    FINAL_RECORDED=1
+    exit "$rc"
+    ;;
+  --consolidate-logs|--cleanup) ;;
+  *)
+    # Retry prior issues without discarding their detailed logs.
+    report_pending_locked || true
+    # Only clean obsolete successful logs, as verified by their receipts.
+    prune_success || true
+    ;;
+esac
+flock -u 7
+exec 7>&-
 begin_stage run launcher
 # Move only recognizable completed legacy logs and their receipts, never
 # application data, active/unknown logs, tracked files, links or collisions.
@@ -740,7 +775,7 @@ runner_blob="${BASH_REMATCH[2]}"
 [[ -z "$(git -C "$REPO" ls-tree "$revision" -- scripts/run.sh)" ]] || fail 'Trusted main unexpectedly contains a duplicate launcher.'
 # Acquire both locks while synchronizing and removing exact obsolete copies.
 exec 7>>"$release_lock"
-if ! flock -n 7; then launch_log 'Existing release build running; skipped.'; FINAL_RECORDED=1; exit "$project_rc"; fi
+if ! flock -n 7; then SKIPPED=1; launch_log 'Existing release build running; skipped.'; FINAL_RECORDED=1; exit "$project_rc"; fi
 legacy_checkout="$REPO/scripts/run.sh"
 if [[ -e "$legacy_checkout" || -L "$legacy_checkout" ]]; then
   if ! git -C "$REPO" ls-files --error-unmatch -- scripts/run.sh >/dev/null 2>&1; then
