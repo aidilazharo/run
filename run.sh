@@ -411,6 +411,8 @@ case "$LAUNCH_MODE" in
     rc=0; report_pending_locked || rc=$?
     if (( rc != 0 )); then launch_log 'ERROR: GitHub issue reporting incomplete; local errors retained.'; fi
     FINAL_RECORDED=1
+    flock -u 7
+    exec 7>&-
     exit "$rc"
     ;;
   --consolidate-logs|--cleanup) ;;
