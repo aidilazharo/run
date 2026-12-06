@@ -214,7 +214,7 @@ def main():
     if not source.startswith(b'#!/usr/bin/env bash\n'):
         raise RuntimeError('Invalid launcher source')
     private_dir(logroot)
-    reports = [read_report(logroot, excluded)] if excluded.name.startswith('error-run--') else []
+    reports = [read_report(logroot, excluded)]
     reports = [r for r in reports if r and r['project']=='run']
     if not reports:
         print('No error, no repair: latest eligible run succeeded or no completed failure exists.')
@@ -327,15 +327,24 @@ def project_path(name):
     if name in ATGV_PROJECTS: return Path.home()/'extension-library'/name
     return Path.home()/name/name
 ERROR_NAME=re.compile(r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--\d{8}T\d{6}Z-[A-Za-z0-9]+\.log')
+FRIENDLY_ERROR_NAME=re.compile(r'ERROR-(ATGV|LIBRARY|ATGV-SCHOOLDAY|SCHOOLDAY|ESPORTS|PHD|RUN)-\d{1,2}\.\d{1,2}\.\d{2}-\d{1,2}:\d{2}(?:AM|PM)(?:-\d+)?\.log')
+ERROR_LABELS={'ATGV':'aiatech-assist','LIBRARY':'tech-stacks-skills','ATGV-SCHOOLDAY':'schoolday','SCHOOLDAY':'schoolday','ESPORTS':'esports','PHD':'phd','RUN':'run'}
 INFRA={'remote-authentication','invalid-gh-token','network-timeout','network-failure','local-permission','memory-pressure','lock-contention','tool-missing','unsafe-path','dirty-or-diverged','legacy-flat-checkout','invalid-origin','tool-environment'}
 SYSTEM_PATH='/usr/local/bin:/usr/bin:/bin'
 MAX_PATCH=256*1024
 
 def read_report(root,path):
-    if path.parent!=root or not (m:=ERROR_NAME.fullmatch(path.name)): return None
-    name,phase,code,source=m.groups()
-    if int(code) in (2,3,75,130,143): return None
+    if path.parent!=root: return None
+    m=ERROR_NAME.fullmatch(path.name);friendly=FRIENDLY_ERROR_NAME.fullmatch(path.name)
+    if not m and not friendly: return None
     lines=read_owned(path,MAX_LOG).decode('utf-8','replace').splitlines()
+    if len(lines)<4: return None
+    if m: name,phase,code,source=m.groups()
+    else:
+        name=ERROR_LABELS[friendly[1]]
+        if not re.fullmatch(r'Phase: [a-z][a-z-]{0,30}',lines[1]) or not re.fullmatch(r'Exit: [1-9]\d{0,2}',lines[2]) or not re.fullmatch(r'Source: (?:[a-f0-9]{40}|unknown)',lines[3]): return None
+        phase,code,source=lines[1][7:],lines[2][6:],lines[3][8:]
+    if int(code) in (2,3,75,130,143): return None
     if lines[:4]!=['Repository: aidilazharo/'+name,'Phase: '+phase,'Exit: '+code,'Source: '+source]: return None
     events=[]
     for n,line in enumerate(lines[4:],5):
@@ -588,7 +597,7 @@ def report_key(report):
 
 def historical_reports(root):
     items=[]
-    for path in root.glob('error-*.log'):
+    for path in [*root.glob('error-*.log'),*root.glob('ERROR-*.log')]:
         try:
             report=read_report(root,path)
             if report: items.append((path.lstat().st_mtime_ns,path,report))

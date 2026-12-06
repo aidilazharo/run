@@ -42,6 +42,78 @@ begin_stage(){
   ACTIVE_REPO="$1"; ACTIVE_PHASE="$2"; ACTIVE_SOURCE="${3:-unknown}"
   ACTIVE_OFFSET=$(stat -c %s "$LAUNCH_LOG") || ACTIVE_OFFSET=0
 }
+project_log_label(){
+  case "$1" in aiatech-assist) echo ATGV;; tech-stacks-skills) echo LIBRARY;; schoolday) echo SCHOOLDAY;; esports) echo ESPORTS;; phd) echo PHD;; run) echo RUN;; *) return 1;; esac
+}
+allocate_outcome_log(){
+  local prefix="$1" stamp out n=1
+  [[ "$prefix" =~ ^(SUCCESS|ERROR)-[A-Z]+(-[A-Z]+)?(-v[0-9]+(\.[0-9]+){1,3}(\.[A-Z]{1,12})?)?$ ]] || return 1
+  stamp=$(LC_ALL=C TZ=Asia/Kuala_Lumpur date '+%-d.%-m.%y-%-I:%M%p') || return 1
+  while (( n <= 1000 )); do
+    out="$LOGROOT/$prefix-$stamp"
+    if (( n > 1 )); then out="$out-$n"; fi
+    out="$out.log"
+    if (set -o noclobber; : > "$out") 2>/dev/null; then printf '%s\n' "$out"; return 0; fi
+    [[ -e "$out" || -L "$out" ]] || return 1
+    n=$((n+1))
+  done
+  return 1
+}
+error_project(){
+  local header
+  [[ -f "$1" && ! -L "$1" && -O "$1" ]] || return 1
+  IFS= read -r header < "$1" || return 1
+  case "$header" in
+    'Repository: aidilazharo/run') echo run;;
+    'Repository: aidilazharo/aiatech-assist') echo aiatech-assist;;
+    'Repository: aidilazharo/tech-stacks-skills') echo tech-stacks-skills;;
+    'Repository: aidilazharo/schoolday') echo schoolday;;
+    'Repository: aidilazharo/esports') echo esports;;
+    'Repository: aidilazharo/phd') echo phd;;
+    *) return 1;;
+  esac
+}
+save_success(){
+  local project="$1" version="$2" scope="$3" offset="$4" label prefix out
+  label=$(project_log_label "$project") || return 1
+  prefix="SUCCESS-$label"
+  if [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,3}(\.[A-Z]{1,12})?$ ]]; then prefix="$prefix-v$version"; else version=unknown; fi
+  out=$(allocate_outcome_log "$prefix") || return 1
+  if ! { printf 'Repository: aidilazharo/%s\nResult: SUCCESS\nVersion: %s\nScope: %s\n' "$project" "$version" "$scope"; tail -c "+$((offset+1))" -- "$LAUNCH_LOG"; } > "$out"; then rm -f -- "$out"; return 1; fi
+  printf 'Success log: %s\n' "$out"
+}
+project_log_version(){
+  python3 - "$1" <<'PROJECT_LOG_VERSION'
+import json,re,subprocess,sys
+for path in ('VERSION','package.json','app.json','apps/mobile/package.json','apps/mobile/app.json','apps/web/package.json'):
+    p=subprocess.run(['git','-C',sys.argv[1],'show','HEAD:'+path],capture_output=True,text=True,timeout=15)
+    if p.returncode or len(p.stdout)>1024*1024: continue
+    try:
+        if path=='VERSION': value=p.stdout.strip()
+        else:
+            data=json.loads(p.stdout);value=data.get('version') or data.get('expo',{}).get('version')
+        if isinstance(value,str) and re.fullmatch(r'\d+(?:\.\d+){1,3}',value): print(value);break
+    except (ValueError,AttributeError): continue
+PROJECT_LOG_VERSION
+}
+record_atgv_publication(){
+  local version
+  version=$(python3 - "$LAUNCH_LOG" "$ACTIVE_OFFSET" <<'ATGV_PUBLICATION'
+import re,sys
+with open(sys.argv[1],'rb') as f:
+    f.seek(int(sys.argv[2]));local=None;published=None
+    for raw in f:
+        line=raw.decode('utf-8','replace')
+        m=re.search(r'Local verified extension: v(\d+\.\d+\.\d+(?:\.[A-Z]{1,12})?) \| [a-f0-9]{40}',line)
+        if m: local=m[1]
+        p=re.search(r'Published verified (?:package-only|stable) release: https://github\.com/aidilazharo/aiatech-assist/releases/tag/v(\d+\.\d+\.\d+)(?:[-.]\S+)?\s*$',line)
+        if p and local and (local==p[1] or local.startswith(p[1]+'.')): published=local
+    if published: print(published)
+ATGV_PUBLICATION
+) || return 1
+  [[ -n "$version" ]] || return 0
+  save_success aiatech-assist "$version" 'Verified GitHub VSIX publication; regression status is independent' "$ACTIVE_OFFSET"
+}
 save_error(){
   local project="$1" phase="$2" code="$3" source="$4" offset="${5:-0}" out
   case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) project=run ;; esac
@@ -49,7 +121,10 @@ save_error(){
   [[ "$source" =~ ^[a-f0-9]{40}$ ]] || source=unknown
   [[ "$code" =~ ^[1-9][0-9]{0,2}$ ]] || code=1
   if (( code == 130 || code == 143 )); then return 0; fi
-  out=$(mktemp "$LOGROOT/error-$project--$phase--$code--$source--$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log") || return 1
+  local label
+  label=$(project_log_label "$project") || return 1
+  if [[ "$project" == schoolday ]]; then label=ATGV-SCHOOLDAY; fi
+  out=$(allocate_outcome_log "ERROR-$label") || return 1
   if ! { printf 'Repository: aidilazharo/%s\nPhase: %s\nExit: %s\nSource: %s\n' "$project" "$phase" "$code" "$source"; tail -c "+$((offset+1))" -- "$LAUNCH_LOG"; } > "$out"; then
     rm -f -- "$out"; return 1
   fi
@@ -62,7 +137,7 @@ render_sectioned_log(){
   local section project file found
   printf 'Server error report (current execution only)\n' || return 1
   for file in "${SESSION_ERRORS[@]}"; do
-    [[ "${file##*/}" == error-run--* ]] || continue
+    [[ "$(error_project "$file")" == run ]] || continue
     printf '\nLauncher error (aidilazharo/run):\n' || return 1
     sed 's/^/  /' -- "$file" || return 1
   done
@@ -77,7 +152,7 @@ render_sectioned_log(){
     printf '\n#%s\n' "$section" || return 1
     found=0
     for file in "${SESSION_ERRORS[@]}"; do
-      [[ "${file##*/}" == "error-$project--"* ]] || continue
+      [[ "$(error_project "$file")" == "$project" ]] || continue
       found=1
       # Indent diagnostic lines so they cannot mimic section delimiters.
       sed 's/^/  /' -- "$file" || return 1
@@ -90,29 +165,40 @@ render_sectioned_log(){
 write_sectioned_log(){
   local out
   (( ${#SESSION_ERRORS[@]} > 0 )) || return 0
-  out=$(mktemp "$LOGROOT/run-errors-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log") || return 1
+  out=$(allocate_outcome_log ERROR-RUN-SUMMARY) || return 1
   if ! render_sectioned_log > "$out"; then rm -f -- "$out"; return 1; fi
   printf 'Sectioned error log: %s\n' "$out"
 }
 report_once(){
   python3 - "$1" <<'REPORT_ERROR'
-import hashlib,json,os,re,stat,subprocess,sys
+import datetime as dt,hashlib,json,os,re,stat,subprocess,sys
 from pathlib import Path
 p=Path(sys.argv[1])
 pattern=r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--(\d{8}T\d{6}Z)-[A-Za-z0-9]+\.log'
 try:
     match=re.fullmatch(pattern,p.name)
-    if not match: sys.exit(1)
+    friendly=re.fullmatch(r'ERROR-(ATGV|LIBRARY|ATGV-SCHOOLDAY|SCHOOLDAY|ESPORTS|PHD|RUN)-(\d{1,2}\.\d{1,2}\.\d{2}-\d{1,2}:\d{2}(?:AM|PM))(?:-\d+)?\.log',p.name)
+    if not match and not friendly: sys.exit(1)
     fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     with os.fdopen(fd,'rb') as f:
         st=os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid(): sys.exit(1)
+        header=[f.readline(256).decode('utf-8','replace').rstrip('\r\n') for _ in range(4)]
+        f.seek(0)
         limit=2*1024*1024
         truncated=st.st_size>limit
         if truncated: f.seek(st.st_size-limit)
         raw=f.read(limit)
     lines=raw.decode('utf-8','replace').splitlines()
-    project,phase,code,source,stamp=match.groups()
+    if match:
+        project,phase,code,source,stamp=match.groups()
+    else:
+        label,date=friendly.groups()
+        project={'ATGV':'aiatech-assist','LIBRARY':'tech-stacks-skills','ATGV-SCHOOLDAY':'schoolday','SCHOOLDAY':'schoolday','ESPORTS':'esports','PHD':'phd','RUN':'run'}[label]
+        if not re.fullmatch(r'Phase: [a-z][a-z-]{0,30}',header[1]) or not re.fullmatch(r'Exit: [1-9]\d{0,2}',header[2]) or not re.fullmatch(r'Source: (?:[a-f0-9]{40}|unknown)',header[3]): sys.exit(1)
+        phase,code,source=header[1][7:],header[2][6:],header[3][8:]
+        stamp=dt.datetime.strptime(date,'%d.%m.%y-%I:%M%p').replace(tzinfo=dt.timezone(dt.timedelta(hours=8))).astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    if header!=['Repository: aidilazharo/'+project,'Phase: '+phase,'Exit: '+code,'Source: '+source]: sys.exit(1)
     repo='aidilazharo/'+project
     fingerprint=hashlib.sha256(('|'.join((repo,phase,code,source))).encode()).hexdigest()[:20]
     title=project+' server '+phase+' failure ['+fingerprint+']'
@@ -227,7 +313,7 @@ REPORT_ERROR
 report_error(){
   local file="$1" result url artifact rc=0 project
   [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
-  project="${file##*/}"; project="${project#error-}"; project="${project%%--*}"
+  project=$(error_project "$file") || return 1
   case "$project" in run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills) ;; *) return 1 ;; esac
   # Previously acknowledged issues without artifacts are retried while retained.
   if grep -Eq "^RUN_ERROR_ARTIFACT https://github\.com/aidilazharo/$project/issues/[1-9][0-9]*/artifacts/[1-9][0-9]*$" "$file"; then return 0; fi
@@ -250,8 +336,8 @@ report_error(){
 process_error_reports(){
   local file rc=0
   shopt -s nullglob
-  for file in "$LOGROOT"/error-*.log; do
-    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || continue
+  for file in "$LOGROOT"/error-*.log "$LOGROOT"/ERROR-*.log; do
+    [[ -f "$file" && ! -L "$file" && -O "$file" && "${file##*/}" != ERROR-RUN-SUMMARY-* ]] || continue
     report_error "$file" || rc=1
   done
   shopt -u nullglob
@@ -357,7 +443,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 logs = []
 for p in root.glob('*.log'):
-    if p.name.startswith(('.', 'error-', 'build-atgv-release-')):
+    if p.name.startswith(('.', 'error-', 'build-atgv-release-')) or (p.name.startswith('ERROR-') and not p.name.startswith('ERROR-RUN-SUMMARY-')):
         continue
     try:
         st = p.lstat()
@@ -1192,6 +1278,9 @@ check_project(){
       stamp=$(mktemp "$BASE/.atgv-project-$name.XXXXXXXX") || return 1
       printf '%s\n' "$source" > "$stamp" && mv -fT -- "$stamp" "$marker" || { rm -f -- "$stamp"; return 1; }
       launch_log "$name: successful test checkpoint saved for $source."
+      local version
+      version=$(project_log_version "$dir") || version=unknown
+      save_success "$name" "$version" "Verified project tests passed" "$ACTIVE_OFFSET" || launch_log "$name: WARNING: success log could not be saved."
     fi
   elif [[ "$behind" != 0 ]]; then
     launch_log "$name: remote updates available; use --sync-projects to apply safely."
@@ -1391,6 +1480,7 @@ if (( AUTH_FALLBACK_USED )); then
 else
   /bin/bash "$TARGET" "$@" 2>&1 | log_stream || rc=$?
 fi
+case "$LAUNCH_MODE" in ''|--build-package|--build-full) record_atgv_publication || launch_log "WARNING: ATGV publication success log could not be saved." ;; esac
 if (( rc != 0 )); then
   if (( rc != 130 && rc != 143 )); then
     read -r error_repo error_phase error_source child_log <<< "$(atgv_failure_context)"
