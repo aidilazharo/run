@@ -517,7 +517,7 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --run-projects  Compatibility alias for --test-projects
   --projects      Check/clone esports, phd and schoolday; report remote status
   --sync-projects Check/clone and fast-forward clean main checkouts only
-  --build-full    Daily full tests only 00:00–06:00 MYT; otherwise VSIX only
+  --build-full    Daily full tests only 01:00–06:00 MYT; otherwise VSIX only
   --build-package Package only; no base version increment or AI source repair
   --headless      Real isolated VS Code extension-host smoke test
   --br-upload     Local BR document import and chunking test
@@ -1318,9 +1318,9 @@ for obsolete in "$BASE/run.sh" "$BASE/server-runner.sh"; do
 done
 flock -u 7
 exec 7>&-
-# During 00:00–06:00 Malaysian time, unchanged published sources must reach the builder
+# During 01:00–06:00 Malaysian time, unchanged published sources must reach the builder
 # until today's full regression suite has passed. Failed attempts do not count.
-# Weekend runs also require a verified same-version VSIX packaging checkpoint.
+# Weekend runs require a verified same-version VSIX publication even after the test cutoff.
 if [[ -z "$LAUNCH_MODE" ]]; then
   released_pair="$BASE/.atgv-last-published-sources"
   daily_marker="$BASE/.atgv-last-full-test-day"
@@ -1332,12 +1332,11 @@ if [[ -z "$LAUNCH_MODE" ]]; then
   [[ "$weekday" =~ ^[1-7]$ ]] || fail 'Invalid Malaysian weekday.'
   [[ "$hour" =~ ^([01][0-9]|2[0-3])$ ]] || fail 'Invalid Malaysian clock.'
   daily_done=0
-  if (( 10#$hour >= 6 )); then
+  if (( 10#$hour < 1 || 10#$hour >= 6 )) || [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then
     daily_done=1
-  elif [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then
-    if [[ "$weekday" =~ ^[1-5]$ ]] || [[ -f "$weekend_marker" && "$(cat "$weekend_marker")" == "$today" ]]; then
-      daily_done=1
-    fi
+  fi
+  if [[ "$weekday" =~ ^[67]$ ]] && [[ ! -f "$weekend_marker" || "$(cat "$weekend_marker")" != "$today" ]]; then
+    daily_done=0
   fi
   [[ ! -L "$released_pair" && ( ! -e "$released_pair" || ( -f "$released_pair" && -O "$released_pair" ) ) ]] || fail 'Unsafe release checkpoint.'
   if [[ -f "$released_pair" ]]; then
@@ -1348,7 +1347,7 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     ACTIVE_SOURCE="$lib_revision"
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
       if (( daily_done )); then
-        launch_log 'ATGV Extension and Library: NO NEW CODE; outside 00:00–06:00 MYT or daily tests and required weekend packaging complete. No build or full tests started.'
+        launch_log 'ATGV Extension and Library: NO NEW CODE; daily regression not due and required weekend publication complete. No build or full tests started.'
         run_other_projects run
         FINAL_RECORDED=1
         exit "$project_rc"
