@@ -386,8 +386,20 @@ PRUNE_OLD_LOGS
 }
 # Startup scans retained failures before ordinary synchronization/build work.
 # Fresh failures can still receive one guarded end-of-run repair.
+nightly_test_seconds(){
+  python3 -c 'import datetime as d; n=d.datetime.now(d.timezone(d.timedelta(hours=8))); print(max(0,int((n.replace(hour=6,minute=0,second=0,microsecond=0)-n).total_seconds())))'
+}
+nightly_tests_allowed(){
+  local seconds
+  seconds=$(nightly_test_seconds) || return 1
+  [[ "$seconds" =~ ^[0-9]+$ ]] && (( seconds > 20 ))
+}
 dispatch_codex_repairs(){
   local phase="${1:-current}" rc=0
+  if ! nightly_tests_allowed; then
+    printf 'CODEX_DEFERRED: repair verification restricted to 00:00–06:00 MYT.\n'
+    return 0
+  fi
   case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full|--repair-logs) ;; *) return 0 ;; esac
   if [[ "$phase" != startup ]]; then
     [[ ${#SESSION_ERRORS[@]} -gt 0 || -d "$BASE/.run-codex-state" ]] || return 0
@@ -505,13 +517,13 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --run-projects  Compatibility alias for --test-projects
   --projects      Check/clone esports, phd and schoolday; report remote status
   --sync-projects Check/clone and fast-forward clean main checkouts only
-  --build-full    Daily full tests if due; weekday-only base version increment
+  --build-full    Daily full tests only 00:00–06:00 MYT; otherwise VSIX only
   --build-package Package only; no base version increment or AI source repair
   --headless      Real isolated VS Code extension-host smoke test
   --br-upload     Local BR document import and chunking test
   --health-only   Server, repositories and test module health
   --issues        Retry pending per-project GitHub error reports
-  --repair-logs    Review retained error logs and attempt verified repairs only (no release)
+  --repair-logs    Review retained errors during 00:00–06:00 MYT only (no release)
   --cleanup-branches Delete verified merged remote maintenance branches; preserve unmerged work
   --cleanup       Consolidate positively identified ATGV files from parent home
   --check         Validate fetched scripts without running builds
@@ -577,6 +589,7 @@ flock -u 7
 exec 7>&-
 case "$LAUNCH_MODE" in
   ''|--test-projects|--run-projects|--build-full|--repair-logs)
+    if nightly_tests_allowed; then
     begin_stage run startup-repair
     launch_log 'CODEX_STARTUP: study retained /root/logs errors before normal build work.'
     startup_rc=0
@@ -590,6 +603,9 @@ case "$LAUNCH_MODE" in
     if (( startup_rc != 0 )); then
       launch_log 'WARNING: startup repair deferred; retained errors remain available for retry.'
       if [[ "$LAUNCH_MODE" == --repair-logs ]]; then exit "$startup_rc"; fi
+    fi
+    else
+      launch_log 'TEST_WINDOW_CLOSED: startup Codex repair deferred to midnight–6 AM MYT.'
     fi
     ;;
 esac
@@ -988,12 +1004,19 @@ run_branch_maintenance(){
 # Finite CI-style checks only. Development server-runner.sh scripts intentionally
 # start long-lived servers and are never invoked by this scheduled launcher.
 run_project(){
-  local name="$1" dir="$2" output rc=0
+  local name="$1" dir="$2" output rc=0 remaining limit
+  remaining=$(nightly_test_seconds) || return 1
+  if (( remaining <= 20 )); then
+    launch_log "$name: TEST_WINDOW_CLOSED; tests deferred to next nightly window."
+    return 75
+  fi
+  limit=$((remaining-16))
+  (( limit <= 1800 )) || limit=1800
   output=$(mktemp "$LOGROOT/$name-test-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX.log") || return 1
   launch_log "$name: testing synchronized source (no persistent servers); log: $output"
   # The timeout owns the test process group; the children cannot inherit the
   # launcher lock. Never pass fallback GitHub/Atlassian credentials to tests.
-  timeout --kill-after=15s 1800s bash -s -- "$name" "$dir" 9>&- 2>&1 <<'PROJECT_TESTS' | log_stream | tee "$output" || rc=$?
+  timeout --kill-after=15s "${limit}s" bash -s -- "$name" "$dir" 9>&- 2>&1 <<'PROJECT_TESTS' | log_stream | tee "$output" || rc=$?
 set -euo pipefail
 name="$1"
 cd -- "$2"
@@ -1086,6 +1109,10 @@ case "$name" in
 esac
 echo "$name: finite tests completed successfully."
 PROJECT_TESTS
+  if (( (rc == 124 || rc == 137) && limit < 1800 )); then
+    launch_log "$name: TEST_WINDOW_CLOSED; timed out at nightly cutoff, no success checkpoint."
+    return 75
+  fi
   if (( rc == 124 || rc == 137 )); then launch_log "$name: test deadline exceeded; continue independent work."; fi
   printf '%s: test exit status: %s\n' "$name" "$rc" >> "$output" || { launch_log "$name: ERROR writing test completion marker."; return 1; }
   launch_log "$name: test exit status: $rc"
@@ -1155,8 +1182,12 @@ check_project(){
         launch_log "$name: NO NEW CODE; tests already passed for $source; skipped."
         return 0
       fi
+      if ! nightly_tests_allowed; then launch_log "$name: tests deferred outside 00:00–06:00 MYT."; return 0; fi
       ensure_modules_for_work
-      run_project "$name" "$dir" || return $?
+      local test_rc=0
+      run_project "$name" "$dir" || test_rc=$?
+      if (( test_rc == 75 )); then return 0; fi
+      if (( test_rc != 0 )); then return "$test_rc"; fi
       [[ "$(project_git -C "$dir" rev-parse HEAD)" == "$source" && -z "$(project_git -C "$dir" status --porcelain --untracked-files=normal)" ]] || { launch_log "$name: ERROR checkout changed during tests; checkpoint not saved."; return 1; }
       stamp=$(mktemp "$BASE/.atgv-project-$name.XXXXXXXX") || return 1
       printf '%s\n' "$source" > "$stamp" && mv -fT -- "$stamp" "$marker" || { rm -f -- "$stamp"; return 1; }
@@ -1170,7 +1201,12 @@ check_project(){
 project_rc=$module_rc
 run_other_projects(){
   local action="$1" name err
+  if [[ "$action" == run ]] && ! nightly_tests_allowed; then
+    launch_log 'TEST_WINDOW_CLOSED: all sibling project tests deferred to 00:00–06:00 MYT.'
+    return 0
+  fi
   for name in esports phd schoolday; do
+    if [[ "$action" == run ]] && ! nightly_tests_allowed; then break; fi
     begin_stage "$name" "$action"
     if check_project "$name" "$action"; then :
     else
@@ -1282,7 +1318,7 @@ for obsolete in "$BASE/run.sh" "$BASE/server-runner.sh"; do
 done
 flock -u 7
 exec 7>&-
-# From 01:00 Malaysian time, unchanged published sources must reach the builder
+# During 00:00–06:00 Malaysian time, unchanged published sources must reach the builder
 # until today's full regression suite has passed. Failed attempts do not count.
 # Weekend runs also require a verified same-version VSIX packaging checkpoint.
 if [[ -z "$LAUNCH_MODE" ]]; then
@@ -1296,7 +1332,7 @@ if [[ -z "$LAUNCH_MODE" ]]; then
   [[ "$weekday" =~ ^[1-7]$ ]] || fail 'Invalid Malaysian weekday.'
   [[ "$hour" =~ ^([01][0-9]|2[0-3])$ ]] || fail 'Invalid Malaysian clock.'
   daily_done=0
-  if [[ "$hour" == 00 ]]; then
+  if (( 10#$hour >= 6 )); then
     daily_done=1
   elif [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then
     if [[ "$weekday" =~ ^[1-5]$ ]] || [[ -f "$weekend_marker" && "$(cat "$weekend_marker")" == "$today" ]]; then
@@ -1312,7 +1348,7 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     ACTIVE_SOURCE="$lib_revision"
     if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
       if (( daily_done )); then
-        launch_log 'ATGV Extension and Library: NO NEW CODE; before 01:00 MYT or daily tests and required weekend packaging complete. No build or full tests started.'
+        launch_log 'ATGV Extension and Library: NO NEW CODE; outside 00:00–06:00 MYT or daily tests and required weekend packaging complete. No build or full tests started.'
         run_other_projects run
         FINAL_RECORDED=1
         exit "$project_rc"
@@ -1322,6 +1358,14 @@ if [[ -z "$LAUNCH_MODE" ]]; then
   fi
 fi
 begin_stage aiatech-assist runner "$revision"
+# Explicit smoke/import tests are also subject to the same nightly boundary.
+if [[ "$LAUNCH_MODE" == --headless || "$LAUNCH_MODE" == --br-upload ]]; then
+  if ! nightly_tests_allowed; then
+    launch_log 'TEST_WINDOW_CLOSED: explicit smoke/import test deferred.'
+    FINAL_RECORDED=1
+    exit 0
+  fi
+fi
 case "$LAUNCH_MODE" in
   ''|--build-full|--build-package) ensure_modules_for_work; if (( module_rc != 0 )); then project_rc=1; fi ;;
 esac
