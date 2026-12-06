@@ -29,7 +29,10 @@ SIGNALS = {
     'missing-preflight-tool': r'(?:grep|tee|dirname|cat|rm|env): command not found',
     'missing-runner': r'missing or unsafe scripts/server-runner\.sh|runner not tracked on main',
     'runner-modified': r'runner differs from committed main|runner syntax invalid',
-    'dirty-or-diverged': r'UPDATE/RUN SKIPPED|fast-forward refused',
+    'dirty-or-diverged': r'UPDATE/RUN SKIPPED|fast-forward refused|extension checkout is dirty|local commits or diverged',
+    'test-failure': r'not ok\b|AssertionError|ERR_ASSERTION|tests? failed|PRE_VERSION_(?:EXTENSION|LIBRARY)_TEST_FAILED',
+    'design-failure': r'DESIGN_AUDIT_FAILED',
+    'build-failure': r'PRIORITY_VSIX_BUILD_FAILED|EXTENSION BUILD FAILED|LIBRARY BUILD FAILED',
     'legacy-flat-checkout': r'legacy flat checkout',
     'invalid-origin': r'unexpected origin',
     'network-failure': r'could not resolve host|connection timed out|fetch failed|clone failed|ENOTFOUND',
@@ -300,6 +303,7 @@ def main():
         record.update(status='pushed_verified_repair', installed=False, repairs=variants[candidate], commit=commit)
         atomic_write(target / 'status.json', (json.dumps(record, indent=2) + '\n').encode(), 0o600)
         print('Verified launcher repair pushed:', commit, '(next cron pull installs it)')
+        return 75
     else:
         print('Candidate retained; automatic installation refused:', status)
     print('Codex candidate:', path)
@@ -308,7 +312,12 @@ def main():
 
 
 # Current structured reports are private; Codex sees fixed diagnostic categories.
-PROJECTS={'esports','phd','schoolday'}
+PROJECTS={'esports','phd','schoolday','aiatech-assist','tech-stacks-skills'}
+ATGV_PROJECTS={'aiatech-assist','tech-stacks-skills'}
+
+def project_path(name):
+    if name in ATGV_PROJECTS: return Path.home()/'extension-library'/name
+    return Path.home()/name/name
 ERROR_NAME=re.compile(r'error-(run|esports|phd|schoolday|aiatech-assist|tech-stacks-skills)--([a-z][a-z-]{0,30})--([1-9]\d{0,2})--([a-f0-9]{40}|unknown)--\d{8}T\d{6}Z-[A-Za-z0-9]+\.log')
 INFRA={'remote-authentication','invalid-gh-token','network-timeout','network-failure','local-permission','memory-pressure','lock-contention','tool-missing','unsafe-path','dirty-or-diverged','legacy-flat-checkout','invalid-origin','tool-environment'}
 SYSTEM_PATH='/usr/local/bin:/usr/bin:/bin'
@@ -359,6 +368,8 @@ def allowed_source(name,path):
     parts=Path(path).parts
     if not parts or any(x.startswith('.') or x.lower() in ('test','tests','scripts','node_modules','vendor','dist','build','release','uploads','logs','admin') for x in parts): return False
     if re.search(r'(^|[._/-])(test|spec|secret|credential|config|lock|env|auth|login|payment|register|session)([._/-]|$)',path,re.I): return False
+    if name=='aiatech-assist': return bool(re.fullmatch(r'(?:src|media)/[A-Za-z0-9_./-]+\.(?:js|mjs|cjs|ts|css|html|json)',path))
+    if name=='tech-stacks-skills': return bool(re.fullmatch(r'(?:roles|tech-stacks|ai-harness)/[A-Za-z0-9_./-]+\.(?:js|mjs|cjs|ts|tsx|css|html|md|json)',path))
     if name=='schoolday': return bool(re.fullmatch(r'(?:apps/(?:web|api|signalling)/src|packages/[^/]+/src)/[A-Za-z0-9_./-]+\.(?:ts|tsx|js|mjs|css|html)',path))
     if name=='phd': return bool(re.fullmatch(r'docs/[A-Za-z0-9_./-]+\.(?:html|css|js|svg|xml|txt)',path))
     if name=='esports': return bool(re.fullmatch(r'[A-Za-z0-9_./-]+\.(?:php|js|css|html)',path))
@@ -471,17 +482,18 @@ def issue_number(report):
 def close_verified(report,repo,commit,verified_head=None):
     name=report['project']
     target,title,body=issue_number(report)
+    bodies={body,body.replace('The full error log remains private on the server.','Sanitized error-log evidence is attached as an issue artifact when available. Raw diagnostics remain private on the server.')}
     verified_head=verified_head or commit
     if remote_head(repo,name)!=verified_head: return False
     closed=False
     user=command(['gh','api','user','--jq','.login'],timeout=60).decode().strip().lower()
     rows=json.loads(command(['gh','issue','list','--repo',target,'--state','open','--limit','1000','--json','number,title,body,author'],timeout=60))
     for row in rows:
-        if row.get('title')!=title or row.get('body')!=body or str((row.get('author') or {}).get('login','')).lower() not in (user,'aidilazharo'): continue
+        if row.get('title')!=title or row.get('body') not in bodies or str((row.get('author') or {}).get('login','')).lower() not in (user,'aidilazharo'): continue
         number=row.get('number')
         if type(number)!=int or number<1: continue
         latest=json.loads(command(['gh','api','repos/'+target+'/issues/'+str(number)],timeout=60))
-        if latest.get('state')!='open' or latest.get('title')!=title or latest.get('body')!=body or str((latest.get('user') or {}).get('login','')).lower() not in (user,'aidilazharo') or remote_head(repo,name)!=verified_head: continue
+        if latest.get('state')!='open' or latest.get('title')!=title or latest.get('body') not in bodies or str((latest.get('user') or {}).get('login','')).lower() not in (user,'aidilazharo') or remote_head(repo,name)!=verified_head: continue
         command(['gh','issue','close',str(number),'--repo',target,'--reason','completed','--comment','Verified source repair: https://github.com/'+target+'/commit/'+commit+'. Original isolated check failed; independent candidate checks passed. This is server-test evidence, not production deployment certification.'],timeout=60)
         print('VERIFIED_ISSUE_CLOSED:',target,number,flush=True)
         closed=True
@@ -506,11 +518,15 @@ def reconcile():
             row=json.loads(read_owned(path,65536))
             report=row['report'];candidate=row['candidate'];name=report['project']
             if name not in PROJECTS or report['phase']!='test' or not re.fullmatch(r'[a-f0-9]{40}',candidate) or not re.fullmatch(r'[a-f0-9]{40}',report['source']) or type(report['exit'])!=int: continue
-            repo=Path.home()/name/name
+            repo=project_path(name)
             current=trusted_source(repo,name)
             # The normal launcher must have tested the exact current revision.
-            marker=root/('.atgv-project-'+name+'-tested')
-            if read_owned(marker,1024).decode().strip()!=current: continue
+            if name in ATGV_PROJECTS:
+                published=read_owned(root/'.atgv-last-published-sources',1024).decode().split()
+                if len(published)!=2 or published[0 if name=='aiatech-assist' else 1]!=current: continue
+            else:
+                marker=root/('.atgv-project-'+name+'-tested')
+                if read_owned(marker,1024).decode().strip()!=current: continue
             if subprocess.run(['/usr/bin/git','-C',str(repo),'merge-base','--is-ancestor',candidate,current],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60).returncode: continue
             if close_verified(report,repo,candidate,current): path.unlink()
         except (OSError,RuntimeError,KeyError,ValueError,subprocess.TimeoutExpired):
@@ -520,10 +536,10 @@ def reconcile():
 def project_repair(launcher,report):
     name=report['project']
     if report['phase']!='test' or not re.fullmatch(r'[a-f0-9]{40}',report['source']):
-        print('CODEX_DEFERRED:',name,'non-source failure');return
+        print('CODEX_DEFERRED:',name,'non-source or native-build failure');return 'deferred'
     if report['exit'] in (124,134,137) or any(e['category'] in INFRA for e in report['events']):
-        print('CODEX_DEFERRED:',name,'infrastructure/resource failure');return
-    repo=Path.home()/name/name
+        print('CODEX_DEFERRED:',name,'infrastructure/resource failure');return 'deferred'
+    repo=project_path(name)
     source=trusted_source(repo,name)
     if source!=report['source']: raise RuntimeError('Failure belongs to older source')
     user=pwd.getpwnam('codex-review')
@@ -535,7 +551,7 @@ def project_repair(launcher,report):
         work=Path(folder);work.chmod(0o711)
         baseline,infra=validate(repo,source,name,launcher,work,validator,'baseline')
         if not baseline or infra or baseline!=report['exit']:
-            print('CODEX_DEFERRED:',name,'original failure not independently reproduced');return
+            print('CODEX_DEFERRED:',name,'original failure not independently reproduced');return 'not_reproduced'
         proposal=work/'proposal'
         copy_checkout(repo,source,proposal,user)
         auth=subprocess.run(prefix(user,user.pw_dir)+[codex,'login','status'],cwd=proposal,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
@@ -546,7 +562,7 @@ def project_repair(launcher,report):
         print('CODEX_REPAIR_START:',name,source,flush=True)
         command(['timeout','--kill-after=15s','900s',*prefix(user,user.pw_dir),codex,'-a','never','exec','--sandbox','workspace-write','-'],cwd=proposal,data=prompt.encode(),timeout=940)
         changes=read_candidate(repo,source,proposal,name,user)
-        if not changes: print('CODEX_NO_CHANGE:',name);return
+        if not changes: print('CODEX_NO_CHANGE:',name);return 'no_change'
         candidate=commit_patch(repo,name,source,changes)
         rc,infra=validate(repo,candidate,name,launcher,work,validator,'candidate')
         if rc or infra: raise RuntimeError('Candidate failed independent checks; no push')
@@ -554,38 +570,116 @@ def project_repair(launcher,report):
         push_patch(repo,name,source,candidate)
         print('CODEX_REPAIR_PUSHED:',name,candidate,flush=True)
         try:
-            if close_verified(report,repo,candidate): pending.unlink()
+            if name not in ATGV_PROJECTS and close_verified(report,repo,candidate): pending.unlink()
         except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired): print('ISSUE_CLOSURE_DEFERRED:',name)
+        return 'pushed'
+
+def report_key(report):
+    return hashlib.sha256(json.dumps([report['project'],report['phase'],report['source'],report['exit']],sort_keys=True).encode()).hexdigest()[:20]
+
+def historical_reports(root):
+    items=[]
+    for path in root.glob('error-*.log'):
+        try:
+            report=read_report(root,path)
+            if report: items.append((path.lstat().st_mtime_ns,path,report))
+        except (OSError,RuntimeError,ValueError): continue
+    # Native build receipts recover correct phase and evidence for old reports.
+    for path in root.glob('build-atgv-release-*.log.json'):
+        try:
+            name=path.name[:-5]
+            if not re.fullmatch(r'build-atgv-release-\d{8}-\d{6}-\d+-release\.log',name): continue
+            receipt=json.loads(read_owned(path,65536))
+            project=receipt.get('repository','').split('/')[-1]
+            phase=receipt.get('phase','');source=receipt.get('revision','');code=receipt.get('exit')
+            if receipt.get('schema')!=1 or receipt.get('log')!=name or receipt.get('repository')!='aidilazharo/'+project or project not in ATGV_PROJECTS: continue
+            if receipt.get('revisionKind')!='source' or not re.fullmatch(r'[0-9a-f]{40}',source) or not re.fullmatch(r'[a-z][a-z-]{0,30}',phase): continue
+            if type(code)!=int or not 1<=code<=255 or code in (2,3,75,130,143): continue
+            log=root/name
+            fd=os.open(log,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,'rb') as f:
+                st=os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid(): continue
+                if st.st_size<=MAX_LOG: data=f.read(MAX_LOG)
+                else:
+                    data=f.read(MAX_LOG//2);f.seek(-MAX_LOG//2,os.SEEK_END);data+=b'\n'+f.read(MAX_LOG//2)
+            events=[]
+            for n,line in enumerate(data.decode('utf-8','replace').splitlines(),1):
+                for category,rx in SIGNALS.items():
+                    if len(events)<150 and re.search(rx,line,re.I):
+                        events.append({'project':project,'line':n,'category':category})
+            items.append((path.lstat().st_mtime_ns,log,{'project':project,'phase':phase,'source':source,'exit':code,'events':events}))
+        except (OSError,RuntimeError,ValueError,TypeError,AttributeError): continue
+    groups={}
+    for timestamp,path,report in items:
+        key=report_key(report);prior=groups.get(key)
+        if prior is None or (len(report['events']),timestamp)>(len(prior[2]['events']),prior[0]): groups[key]=(timestamp,path,report)
+    rank={'run':0,'aiatech-assist':1,'tech-stacks-skills':2,'schoolday':3,'esports':4,'phd':5}
+    return sorted(groups.values(),key=lambda row:(rank.get(row[2]['project'],99),-row[0]))
 
 def dispatch():
     launcher,root=map(Path,sys.argv[2:4])
     verify_lock(launcher)
+    private_dir(root)
+    startup=sys.argv[1]=='--startup'
+    if startup:
+        rows=historical_reports(root)
+        print('CODEX_STARTUP_SCAN:',len(rows),'distinct retained failures',flush=True)
+    else:
+        rows=[]
+        for filename in sys.argv[4:]:
+            try:
+                path=Path(filename);report=read_report(root,path)
+                if report: rows.append((path.lstat().st_mtime_ns,path,report))
+            except (OSError,RuntimeError,ValueError): continue
+    if not rows:
+        print('CODEX_NO_ERRORS: no eligible retained failure records',flush=True)
+        return 0
     seen=set()
-    for filename in sys.argv[4:]:
+    for _,path,report in rows:
+        name=report['project']
+        if name in seen or name not in PROJECTS|{'run'}: continue
+        if not startup and name in ATGV_PROJECTS: continue
+        key=report_key(report)
         try:
-            path=Path(filename)
-            report=read_report(root,path)
-            if not report or report['project'] in seen: continue
-            name=report['project']
-            seen.add(name)
-            if name not in PROJECTS|{'run'}: continue # ATGV owns its native repair pipeline.
-            # One attempt per failing source and phase per hour; no tight loops.
-            key=hashlib.sha256(json.dumps([name,report['phase'],report['source'],report['exit']],sort_keys=True).encode()).hexdigest()[:20]
-            state=private_dir(Path.home()/'extension-library'/'.run-codex-state')/key
+            folder=private_dir(Path.home()/'extension-library'/'.run-codex-state')
+            state=folder/key
+            checkpoint=folder/('queue-'+key+'.json')
+            if checkpoint.exists():
+                prior=json.loads(read_owned(checkpoint,65536))
+                if prior.get('status')=='pushed': continue
             if state.exists():
                 read_owned(state,1024)
                 if time.time()-state.stat().st_mtime<3600:
-                    print('CODEX_COOLDOWN:',name);continue
+                    print('CODEX_COOLDOWN:',name,report['phase'],flush=True);continue
+            if name!='run':
+                if report['phase']!='test' or report['exit'] in (124,134,137) or any(e['category'] in INFRA for e in report['events']):
+                    print('CODEX_DEFERRED:',name,report['phase'],'native/infrastructure review',flush=True);continue
+                if trusted_source(project_path(name),name)!=report['source']:
+                    print('CODEX_DEFERRED:',name,'historical revision differs from current main',flush=True);continue
+            seen.add(name)
             atomic_write(state,b'attempt\n',0o600)
-            if name=='run':
-                old=sys.argv
-                try:
-                    sys.argv=[old[0],str(launcher),str(root),str(path)]
-                    main()
-                finally: sys.argv=old
-            else: project_repair(launcher,report)
+            status='attempted'
+            try:
+                if name=='run':
+                    old=sys.argv
+                    try:
+                        sys.argv=[old[0],str(launcher),str(root),str(path)]
+                        result=main()
+                    finally: sys.argv=old
+                    status='pushed' if result==75 else 'reviewed'
+                else:
+                    status=project_repair(launcher,report) or 'attempted'
+            except (OSError,RuntimeError,KeyError,ValueError,subprocess.TimeoutExpired):
+                status='deferred'
+                raise
+            finally:
+                atomic_write(checkpoint,(json.dumps({'schema':1,'report':report,'status':status,'updated':int(time.time())})+'\n').encode(),0o600)
+            if name=='run' and status=='pushed':
+                print('CODEX_LAUNCHER_UPDATED: next cron pull will load verified main; do not replay the current shell.',flush=True)
+                return 75
         except (OSError,RuntimeError,KeyError,ValueError,subprocess.TimeoutExpired) as exc:
-            print('CODEX_REPAIR_DEFERRED:',type(exc).__name__,str(exc) if isinstance(exc,RuntimeError) else 'check account, paths and tools',flush=True)
+            print('CODEX_REPAIR_DEFERRED:',name,type(exc).__name__,str(exc) if isinstance(exc,RuntimeError) else 'check account, paths and tools',flush=True)
     return 0
 
 
@@ -593,7 +687,7 @@ if __name__ == '__main__':
     try:
         if len(sys.argv)==3 and sys.argv[1]=='--reconcile':
             sys.exit(reconcile())
-        sys.exit(dispatch() if len(sys.argv)>=4 and sys.argv[1]=='--dispatch' else main())
+        sys.exit(dispatch() if len(sys.argv)>=4 and sys.argv[1] in ('--dispatch','--startup') else main())
     except (OSError, RuntimeError, KeyError, ValueError, subprocess.TimeoutExpired) as exc:
         print('Codex maintenance stopped:', type(exc).__name__, str(exc) if isinstance(exc, RuntimeError) else 'check account, paths and tools', file=sys.stderr)
         sys.exit(1)
