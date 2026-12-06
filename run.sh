@@ -22,6 +22,8 @@ REPORT_RC=0
 HAVE_LOCK=0
 SKIPPED=0
 SESSION_ERRORS=()
+PROJECT_WORK=0
+IDLE_RELEASE=0
 launch_log(){
   local line
   line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') [ATGV launcher] $*"
@@ -488,12 +490,12 @@ nightly_tests_allowed(){
 }
 dispatch_codex_repairs(){
   local phase="${1:-current}" rc=0
-  if ! nightly_tests_allowed; then
+  if [[ "$phase" != idle ]] && ! nightly_tests_allowed; then
     printf 'CODEX_DEFERRED: repair verification restricted to 00:00–06:00 MYT.\n'
     return 0
   fi
   case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full|--repair-logs) ;; *) return 0 ;; esac
-  if [[ "$phase" != startup ]]; then
+  if [[ "$phase" != startup && "$phase" != idle ]]; then
     [[ ${#SESSION_ERRORS[@]} -gt 0 || -d "$BASE/.run-codex-state" ]] || return 0
   fi
   local checkout="$LAUNCH_HOME/run" helper="$LAUNCH_HOME/run/server-improve-run.py" launcher="$LAUNCH_HOME/run/run.sh" release_lock="$BASE/.atgv-release.lock" expected
@@ -508,6 +510,8 @@ dispatch_codex_repairs(){
     python3 "$helper" --reconcile "$launcher" || exit 1
     if [[ "$phase" == startup ]]; then
       python3 "$helper" --startup "$launcher" "$LOGROOT"
+    elif [[ "$phase" == idle ]]; then
+      python3 "$helper" --idle "$launcher" "$LOGROOT"
     elif (( ${#SESSION_ERRORS[@]} > 0 )); then
       python3 "$helper" --dispatch "$launcher" "$LOGROOT" "${SESSION_ERRORS[@]}"
     fi
@@ -607,7 +611,7 @@ auth_error(){
 }
 usage(){ cat <<'EOF'
 Usage: ~/run/run.sh [MODE] (or ~/run.sh)
-  (none)          Check main revisions; ATGV priority, tests, failure-only Codex repair
+  (none)          Check main revisions; ATGV priority, nightly tests, idle Codex maintenance
   --update-modules Refresh required build tools only (force daily maintenance)
   --clean-logs     Clear all regular files in the central log directory and exit
   --consolidate-logs Move recognized legacy logs into the central log directory
@@ -1238,6 +1242,7 @@ check_project(){
     if ! auth_retry project_git clone --branch main --single-branch -- "$url" "$dir"; then
       launch_log "$name: ERROR clone failed."; return 1
     fi
+    PROJECT_WORK=1
     launch_log "$name: cloned main."
   fi
   if [[ -L "$dir/.git" ]] || ! root=$(project_git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || [[ "$root" != "$dir" ]]; then
@@ -1264,6 +1269,7 @@ check_project(){
       launch_log "$name: UPDATE/RUN SKIPPED (local changes, non-main branch or local commits); untouched."; return 1
     fi
     if [[ "$behind" != 0 ]]; then
+      PROJECT_WORK=1
       if ! project_git -C "$dir" merge --ff-only --no-overwrite-ignore refs/remotes/origin/main 2>&1 | log_stream; then
         launch_log "$name: ERROR fast-forward refused."; return 1
       fi
@@ -1282,6 +1288,7 @@ check_project(){
         return 0
       fi
       if ! nightly_tests_allowed; then launch_log "$name: tests deferred outside 00:00–06:00 MYT."; return 0; fi
+      PROJECT_WORK=1
       ensure_modules_for_work
       local test_rc=0
       run_project "$name" "$dir" || test_rc=$?
@@ -1471,6 +1478,20 @@ if (( rc != 0 )); then
   FINAL_RECORDED=1
   exit "$rc"
 fi
-if [[ -z "$LAUNCH_MODE" ]]; then run_other_projects run; fi
+# Only the trusted child builder may certify a no-build cycle. A success
+# alone is insufficient (it may have just generated a new VSIX).
+if [[ -z "$LAUNCH_MODE" ]]; then
+  if tail -c "+$((ACTIVE_OFFSET+1))" -- "$LAUNCH_LOG" | grep -E 'NO NEW CODE: (remote package-only release verified; full regression remains scheduled\.|both remote releases and checksums verified\.)' >/dev/null; then
+    IDLE_RELEASE=1
+  fi
+  run_other_projects run
+  if (( IDLE_RELEASE && ! PROJECT_WORK && project_rc == 0 && ${#SESSION_ERRORS[@]} == 0 )); then
+    begin_stage run idle-codex
+    launch_log 'CODEX_IDLE: release verified without new VSIX; checking all project revisions before bounded maintenance.'
+    dispatch_codex_repairs idle 2>&1 | log_stream || launch_log 'WARNING: idle Codex maintenance deferred; normal build outcome unchanged.'
+  else
+    launch_log 'CODEX_IDLE_SKIPPED: build, project update, test or failure took priority.'
+  fi
+fi
 FINAL_RECORDED=1
 exit "$project_rc"
