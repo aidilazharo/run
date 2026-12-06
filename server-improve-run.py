@@ -23,9 +23,17 @@ MAX_LOG = 4 * 1024 * 1024
 MAX_REPORTS = 12
 
 def nightly_budget(limit):
-    now=dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
-    remaining=int((now.replace(hour=6,minute=0,second=0,microsecond=0)-now).total_seconds())-16
-    if remaining<=0: raise RuntimeError('TEST_WINDOW_CLOSED: Codex repair and independent tests deferred to 00:00–06:00 MYT')
+    now=dt.datetime.now().astimezone()
+    remaining=int((now.replace(hour=6,minute=0,second=0,microsecond=0)-now).total_seconds())-16 if now.hour<6 else 0
+    if remaining<=0: raise RuntimeError('TEST_WINDOW_CLOSED: Codex repair and independent tests deferred to 00:00–06:00 server local time')
+    return min(limit,remaining)
+
+def idle_preparation_budget(limit):
+    now=dt.datetime.now().astimezone()
+    if now.hour<6: return nightly_budget(limit)
+    midnight=(now+dt.timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    remaining=int((midnight-now).total_seconds())-60
+    if remaining<=0: raise RuntimeError('CODEX_IDLE_DEFERRED: midnight priority window approaching')
     return min(limit,remaining)
 # Only fixed diagnostic categories and structured launcher events leave the server.
 # No arbitrary log text, file paths, document contents, emails or tokens are sent.
@@ -585,6 +593,7 @@ def project_repair(launcher,report):
         rc,infra=validate(repo,candidate,name,launcher,work,validator,'candidate')
         if rc or infra: raise RuntimeError('Candidate failed independent checks; no push')
         pending=closure_record(report,candidate)
+        nightly_budget(1)
         push_patch(repo,name,source,candidate)
         print('CODEX_REPAIR_PUSHED:',name,candidate,flush=True)
         try:
@@ -639,7 +648,7 @@ def dispatch():
     launcher,root=map(Path,sys.argv[2:4])
     try: nightly_budget(1)
     except RuntimeError:
-        print('TEST_WINDOW_CLOSED: retained log repair deferred to 00:00–06:00 MYT',flush=True)
+        print('TEST_WINDOW_CLOSED: retained log repair deferred to 00:00–06:00 server local time',flush=True)
         return 0
     verify_lock(launcher)
     private_dir(root)
@@ -856,6 +865,7 @@ def idle_maintenance():
         if name=='schoolday':
             print('CODEX_IDLE_REVIEW_REQUIRED:',name,id,candidate,flush=True);return 0
         if idle_sources()!=sources: raise RuntimeError('Project main changed during idle validation; no push')
+        nightly_budget(1)
         push_patch(repo,name,source,candidate)
         row['status']='pushed'
         atomic_write(pending,(json.dumps(row)+'\n').encode(),0o600)
@@ -910,7 +920,7 @@ def idle_maintenance():
                 'If no source change is justified, leave the checkout unchanged. If required work is outside scope, leave it unchanged. '
                 'Selected task: '+json.dumps(task,ensure_ascii=True))
         print('CODEX_IDLE_START:',name,id,source,flush=True)
-        limit=nightly_budget(900) if night else 900
+        limit=idle_preparation_budget(900)
         command(['timeout','--kill-after=15s',str(limit)+'s',*prefix(user,user.pw_dir),codex,'-a','never','exec','--sandbox','workspace-write','-'],cwd=proposal,data=prompt.encode(),timeout=limit+40)
         changes=read_candidate(repo,source,proposal,name,user)
         if not changes:

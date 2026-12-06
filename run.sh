@@ -478,10 +478,10 @@ for _, _, p, dev, ino in sorted(logs)[:max(0, len(logs)-10)]:
 PRUNE_OLD_LOGS
   )
 }
-# Startup scans retained failures before ordinary synchronization/build work.
-# Fresh failures can still receive one guarded end-of-run repair.
+# Scheduled priority builds and tests run before retained-error maintenance.
+# Explicit --repair-logs remains a dedicated nightly repair command.
 nightly_test_seconds(){
-  python3 -c 'import datetime as d; n=d.datetime.now(d.timezone(d.timedelta(hours=8))); print(max(0,int((n.replace(hour=6,minute=0,second=0,microsecond=0)-n).total_seconds())))'
+  python3 -c 'import datetime as d; n=d.datetime.now().astimezone(); print(max(0,int((n.replace(hour=6,minute=0,second=0,microsecond=0)-n).total_seconds())) if n.hour<6 else 0)'
 }
 nightly_tests_allowed(){
   local seconds
@@ -491,7 +491,7 @@ nightly_tests_allowed(){
 dispatch_codex_repairs(){
   local phase="${1:-current}" rc=0
   if [[ "$phase" != idle ]] && ! nightly_tests_allowed; then
-    printf 'CODEX_DEFERRED: repair verification restricted to 00:00–06:00 MYT.\n'
+    printf 'CODEX_DEFERRED: repair verification restricted to 00:00–06:00 server local time.\n'
     return 0
   fi
   case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full|--repair-logs) ;; *) return 0 ;; esac
@@ -554,6 +554,13 @@ finish(){
     report_pending_locked || true
   fi
   if (( HAVE_LOCK && ! SKIPPED )); then
+    if [[ -z "$LAUNCH_MODE" ]] && nightly_tests_allowed; then
+      # The normal build/test attempt has already finished, including failure
+      # paths. Study retained evidence before starting any new idle work.
+      if (( ! ${NIGHT_REPAIR_DONE:-0} )); then
+        dispatch_codex_repairs startup || printf 'WARNING: retained Codex repair deferred.\n' >&2
+      fi
+    fi
     dispatch_codex_repairs || printf 'WARNING: automatic Codex repair deferred; error evidence retained.\n' >&2
     prune_old_logs || printf 'WARNING: log retention incomplete.\n' >&2
   fi
@@ -619,13 +626,13 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --run-projects  Compatibility alias for --test-projects
   --projects      Check/clone esports, phd and schoolday; report remote status
   --sync-projects Check/clone and fast-forward clean main checkouts only
-  --build-full    Daily full tests only 01:00–06:00 MYT; otherwise VSIX only
+  --build-full    Daily full tests only 00:00–06:00 server local time; otherwise VSIX only
   --build-package Package only; no base version increment or AI source repair
   --headless      Real isolated VS Code extension-host smoke test
   --br-upload     Local BR document import and chunking test
   --health-only   Server, repositories and test module health
   --issues        Retry pending per-project GitHub error reports
-  --repair-logs    Review retained errors during 00:00–06:00 MYT only (no release)
+  --repair-logs    Review retained errors during 00:00–06:00 server local time only (no release)
   --cleanup-branches Delete verified merged remote maintenance branches; preserve unmerged work
   --cleanup       Consolidate positively identified ATGV files from parent home
   --check         Validate fetched scripts without running builds
@@ -647,6 +654,7 @@ trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Capturing diagnostics; retain success, verified no-change and failure outcomes."
 launch_log "SERVER_TIME: $(date '+%F %T %Z (%z)')"
+launch_log 'CODEX_SCHEDULE: 24h VSIX and idle preparation; 00:00–06:00 server local time priority full regression, repair and verified pushes.'
 case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup|--cleanup-branches|--repair-logs) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
 [[ $# -le 1 ]] || fail 'Unexpected arguments.'
 for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
@@ -670,7 +678,7 @@ if ! flock -n 7; then
   exit 0
 fi
 # Normal runs preserve queued error evidence; explicit --clean-logs removes logs.
-# Startup repair runs before ordinary project synchronization and builds.
+# Scheduled repair follows priority build/test work; explicit repair is separate.
 # Avoid removing other invocations' temporary startup captures.
 case "$LAUNCH_MODE" in
   --clean-logs)
@@ -691,7 +699,7 @@ esac
 flock -u 7
 exec 7>&-
 case "$LAUNCH_MODE" in
-  ''|--test-projects|--run-projects|--build-full|--repair-logs)
+  --repair-logs)
     if nightly_tests_allowed; then
     begin_stage run startup-repair
     launch_log 'CODEX_STARTUP: study retained /root/logs errors before normal build work.'
@@ -708,7 +716,7 @@ case "$LAUNCH_MODE" in
       if [[ "$LAUNCH_MODE" == --repair-logs ]]; then exit "$startup_rc"; fi
     fi
     else
-      launch_log 'TEST_WINDOW_CLOSED: startup Codex repair deferred to midnight–6 AM MYT.'
+      launch_log 'TEST_WINDOW_CLOSED: startup Codex repair deferred to midnight–6 AM server local time.'
     fi
     ;;
 esac
@@ -1287,7 +1295,7 @@ check_project(){
         launch_log "$name: NO NEW CODE; tests already passed for $source; skipped."
         return 0
       fi
-      if ! nightly_tests_allowed; then launch_log "$name: tests deferred outside 00:00–06:00 MYT."; return 0; fi
+      if ! nightly_tests_allowed; then launch_log "$name: tests deferred outside 00:00–06:00 server local time."; return 0; fi
       PROJECT_WORK=1
       ensure_modules_for_work
       local test_rc=0
@@ -1311,7 +1319,7 @@ project_rc=$module_rc
 run_other_projects(){
   local action="$1" name err
   if [[ "$action" == run ]] && ! nightly_tests_allowed; then
-    launch_log 'TEST_WINDOW_CLOSED: all sibling project tests deferred to 00:00–06:00 MYT.'
+    launch_log 'TEST_WINDOW_CLOSED: all sibling project tests deferred to 00:00–06:00 server local time.'
     return 0
   fi
   for name in esports phd schoolday; do
@@ -1485,6 +1493,17 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     IDLE_RELEASE=1
   fi
   run_other_projects run
+  if nightly_tests_allowed; then
+    begin_stage run priority-repair
+    launch_log 'CODEX_NIGHT_PRIORITY: build/test checks finished; review retained errors before idle backlog.'
+    repair_rc=0
+    dispatch_codex_repairs startup 2>&1 | log_stream || repair_rc=$?
+    NIGHT_REPAIR_DONE=1
+    if (( repair_rc != 0 )); then
+      IDLE_RELEASE=0
+      launch_log 'CODEX_IDLE_DEFERRED: retained repair requires another cycle.'
+    fi
+  fi
   if (( IDLE_RELEASE && ! PROJECT_WORK && project_rc == 0 && ${#SESSION_ERRORS[@]} == 0 )); then
     begin_stage run idle-codex
     launch_log 'CODEX_IDLE: release verified without new VSIX; checking all project revisions before bounded maintenance.'
