@@ -809,6 +809,41 @@ def idle_issue_work(sources,folder):
     finally:
         Path(path).unlink(missing_ok=True)
 
+def issue_scan():
+    launcher,root=map(Path,sys.argv[2:4])
+    verify_lock(launcher);private_dir(root)
+    folder=private_dir(Path.home()/'extension-library'/'.run-codex-state')
+    gh=shutil.which('gh',path=SYSTEM_PATH)
+    if not gh:
+        print('CODEX_ISSUES_DEFERRED: GitHub CLI unavailable',flush=True);return 0
+    repositories=['aidilazharo/'+name for name in (*IDLE_ORDER,'run')]
+    repositories.append('aiamalaysia/my-fow-technology-app-techassists-dev-sdlc')
+    for repo in repositories:
+        key=hashlib.sha256(repo.encode()).hexdigest()[:24]
+        receipt=folder/('issue-inventory-'+key+'.json')
+        if receipt.exists():
+            read_owned(receipt,65536)
+            if time.time()-receipt.stat().st_mtime<900: continue
+        try:
+            # Fetch metadata only. No titles, bodies, comments or raw logs
+            # are passed to the model or persisted as issue instructions.
+            raw=command([gh,'issue','list','--repo',repo,'--state','open','--limit','100','--json','number,labels,updatedAt'],timeout=30)
+            rows=json.loads(raw)
+            if not isinstance(rows,list): raise ValueError('Unexpected issue inventory')
+            items=[]
+            for row in rows:
+                if not isinstance(row,dict) or type(row.get('number')) is not int or row['number']<=0: continue
+                labels=row.get('labels')
+                approved=isinstance(labels,list) and any(isinstance(label,dict) and label.get('name')=='atgv-approved' for label in labels)
+                updated=row.get('updatedAt','')
+                if not isinstance(updated,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z',updated): updated=''
+                items.append({'number':row['number'],'approvalLabelPresent':approved,'updatedAt':updated})
+            atomic_write(receipt,(json.dumps({'schema':1,'repository':repo,'scannedAt':int(time.time()),'limited':len(rows)>=100,'issues':items})+'\n').encode(),0o600)
+            print('CODEX_ISSUES_SCANNED:',repo,'open',len(items),'approval-labelled',sum(x['approvalLabelPresent'] for x in items),'limited',len(rows)>=100,flush=True)
+        except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired):
+            print('CODEX_ISSUES_DEFERRED:',repo,'inventory unavailable',flush=True)
+    return 0
+
 def idle_maintenance():
     launcher,root=map(Path,sys.argv[2:4])
     verify_lock(launcher);private_dir(root)
@@ -934,6 +969,8 @@ def idle_maintenance():
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv)==4 and sys.argv[1]=='--issue-scan':
+            sys.exit(issue_scan())
         if len(sys.argv)==4 and sys.argv[1]=='--idle':
             sys.exit(idle_maintenance())
         if len(sys.argv)==3 and sys.argv[1]=='--reconcile':

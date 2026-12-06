@@ -490,12 +490,12 @@ nightly_tests_allowed(){
 }
 dispatch_codex_repairs(){
   local phase="${1:-current}" rc=0
-  if [[ "$phase" != idle ]] && ! nightly_tests_allowed; then
+  if [[ "$phase" != idle && "$phase" != issues ]] && ! nightly_tests_allowed; then
     printf 'CODEX_DEFERRED: repair verification restricted to 00:00–06:00 server local time.\n'
     return 0
   fi
   case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full|--repair-logs) ;; *) return 0 ;; esac
-  if [[ "$phase" != startup && "$phase" != idle ]]; then
+  if [[ "$phase" != startup && "$phase" != idle && "$phase" != issues ]]; then
     [[ ${#SESSION_ERRORS[@]} -gt 0 || -d "$BASE/.run-codex-state" ]] || return 0
   fi
   local checkout="$LAUNCH_HOME/run" helper="$LAUNCH_HOME/run/server-improve-run.py" launcher="$LAUNCH_HOME/run/run.sh" release_lock="$BASE/.atgv-release.lock" expected
@@ -507,6 +507,10 @@ dispatch_codex_repairs(){
   (
     exec 7>>"$release_lock" || exit 1
     flock -n 7 || exit 2
+    if [[ "$phase" == issues ]]; then
+      python3 "$helper" --issue-scan "$launcher" "$LOGROOT"
+      exit $?
+    fi
     python3 "$helper" --reconcile "$launcher" || exit 1
     if [[ "$phase" == startup ]]; then
       python3 "$helper" --startup "$launcher" "$LOGROOT"
@@ -554,6 +558,9 @@ finish(){
     report_pending_locked || true
   fi
   if (( HAVE_LOCK && ! SKIPPED )); then
+    if [[ -z "$LAUNCH_MODE" ]] && (( ! ${ISSUE_SCAN_DONE:-0} )); then
+      dispatch_codex_repairs issues || printf 'WARNING: GitHub issue scan deferred.\n' >&2
+    fi
     if [[ -z "$LAUNCH_MODE" ]] && nightly_tests_allowed; then
       # The normal build/test attempt has already finished, including failure
       # paths. Study retained evidence before starting any new idle work.
@@ -654,7 +661,7 @@ trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Capturing diagnostics; retain success, verified no-change and failure outcomes."
 launch_log "SERVER_TIME: $(date '+%F %T %Z (%z)')"
-launch_log 'CODEX_SCHEDULE: 24h VSIX and idle preparation; 00:00–06:00 server local time priority full regression, repair and verified pushes.'
+launch_log 'CODEX_SCHEDULE: 24h priority source updates and VSIX, GitHub issue review, idle backlog preparation; 00:00–06:00 server local time priority full regression, repair and verified pushes.'
 case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup|--cleanup-branches|--repair-logs) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
 [[ $# -le 1 ]] || fail 'Unexpected arguments.'
 for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
@@ -1318,14 +1325,15 @@ check_project(){
 project_rc=$module_rc
 run_other_projects(){
   local action="$1" name err
-  if [[ "$action" == run ]] && ! nightly_tests_allowed; then
-    launch_log 'TEST_WINDOW_CLOSED: all sibling project tests deferred to 00:00–06:00 server local time.'
-    return 0
-  fi
+  local current_action
   for name in esports phd schoolday; do
-    if [[ "$action" == run ]] && ! nightly_tests_allowed; then break; fi
-    begin_stage "$name" "$action"
-    if check_project "$name" "$action"; then :
+    current_action="$action"
+    if [[ "$action" == run ]] && ! nightly_tests_allowed; then
+      current_action=sync
+      launch_log "$name: 24-hour source sync; regression deferred to 00:00–06:00 server local time."
+    fi
+    begin_stage "$name" "$current_action"
+    if check_project "$name" "$current_action"; then :
     else
       err=$?
       project_rc=1
@@ -1493,6 +1501,9 @@ if [[ -z "$LAUNCH_MODE" ]]; then
     IDLE_RELEASE=1
   fi
   run_other_projects run
+  begin_stage run issue-scan
+  dispatch_codex_repairs issues 2>&1 | log_stream || launch_log 'WARNING: GitHub issue scan deferred.'
+  ISSUE_SCAN_DONE=1
   if nightly_tests_allowed; then
     begin_stage run priority-repair
     launch_log 'CODEX_NIGHT_PRIORITY: build/test checks finished; review retained errors before idle backlog.'
