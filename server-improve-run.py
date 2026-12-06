@@ -749,6 +749,57 @@ def idle_tasks(repo,source,name):
         ready.append(task)
     return sorted(ready,key=lambda t:(t['priority'],t['id']))
 
+def idle_issue_work(sources,folder):
+    # Reuse the existing approved, red/green tested ATGV issue workflow.
+    # It is never invoked in daytime or before today's daily regression.
+    base=Path.home()/'extension-library'
+    if os.environ.get('ATGV_USER_ISSUES','1')!='1': return False
+    if read_owned(base/'.atgv-last-full-test-day',128).decode().strip()!=dt.datetime.now().astimezone().date().isoformat(): return False
+    if read_owned(base/'.atgv-last-published-sources',256).decode().strip()!=sources['aiatech-assist']+' '+sources['tech-stacks-skills']: return False
+    cooldown=folder/'idle-user-issue-scan'
+    if cooldown.exists():
+        read_owned(cooldown,128)
+        if time.time()-cooldown.stat().st_mtime<900: return False
+    repo=project_path('aiatech-assist')
+    builder=git(repo,'show',sources['aiatech-assist']+':scripts/build-atgv-release.sh')
+    if b'IDLE_ISSUES_ONLY = ' not in builder or b'IDLE_USER_ISSUES_DEFERRED:' not in builder:
+        print('CODEX_IDLE_ISSUES_DEFERRED: trusted builder has no issue-only mode',flush=True)
+        return False
+    # The builder acquires the same release lock itself. Keep fd 9 (the
+    # master launcher lock), release only the inherited release lock while
+    # running the verified issue-only builder, and reacquire before any
+    # other maintenance. Never allow two release processes concurrently.
+    lock=base/'.atgv-release.lock'
+    st=lock.lstat();held=os.fstat(7)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or (st.st_dev,st.st_ino)!=(held.st_dev,held.st_ino):
+        raise RuntimeError('Idle issue work requires inherited release lock')
+    limit=nightly_budget(3600)
+    if limit<60: return False
+    atomic_write(cooldown,b'attempt\n',0o600)
+    fd,path=tempfile.mkstemp(prefix='.atgv-idle-issue-',suffix='.sh',dir=base)
+    try:
+        with os.fdopen(fd,'wb') as out: out.write(builder)
+        env=dict(os.environ,ATGV_IDLE_ISSUES_ONLY='1',ATGV_BUILD_MODE='auto',ATGV_REPAIR_ISSUES='0')
+        env.pop('ATGV_RUN_INVOCATION',None)
+        fcntl.flock(7,fcntl.LOCK_UN)
+        try:
+            with tempfile.TemporaryFile() as capture:
+                result=subprocess.run(['timeout','--kill-after=15s',str(limit)+'s','/bin/bash',path,str(repo)],env=env,cwd=base,stdout=capture,stderr=subprocess.STDOUT,timeout=limit+40)
+                capture.seek(max(0,capture.tell()-MAX_LOG))
+                output=capture.read().decode('utf-8','replace')
+        finally:
+            fcntl.flock(7,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if result.returncode:
+            print('CODEX_IDLE_ISSUES_DEFERRED: issue-only builder exit',result.returncode,flush=True)
+            return True
+        if 'USER_ISSUE_SELECTED:' in output:
+            print('CODEX_IDLE_ISSUE_ATTEMPT: approved issue processed; backlog deferred to next quiet cycle',flush=True)
+            return True
+        print('CODEX_IDLE_ISSUE_SCAN: no eligible approved report selected',flush=True)
+        return False
+    finally:
+        Path(path).unlink(missing_ok=True)
+
 def idle_maintenance():
     launcher,root=map(Path,sys.argv[2:4])
     verify_lock(launcher);private_dir(root)
@@ -758,6 +809,14 @@ def idle_maintenance():
     # already attempts it; do not duplicate an in-flight or cooled-down repair.
     try: nightly_budget(1);night=True
     except RuntimeError: night=False
+    if night:
+        try:
+            if idle_issue_work(sources,folder): return 0
+        except FileNotFoundError:
+            print('CODEX_IDLE_ISSUES_DEFERRED: stable daily release evidence unavailable',flush=True)
+        # An approved issue repair may have advanced main. Never start a
+        # backlog task using the earlier snapshot.
+        if idle_sources()!=sources: return 0
     user=pwd.getpwnam('codex-review')
     validator=pwd.getpwnam('nobody')
     if os.geteuid()!=0 or user.pw_uid==0 or validator.pw_uid in (0,user.pw_uid):
@@ -811,6 +870,13 @@ def idle_maintenance():
         repo=project_path(name);source=sources[name]
         pending=folder/('idle-'+name+'.json')
         if pending.exists(): continue
+        if name=='schoolday':
+            # Respect the project's no-work-while-an-AI-fix-PR-is-open rule.
+            # Conservatively defer when any open PR exists or access fails.
+            try:
+                prs=json.loads(command(['gh','pr','list','--repo','aidilazharo/schoolday','--state','open','--limit','1','--json','number'],timeout=30))
+                if prs: continue
+            except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired): continue
         for task in idle_tasks(repo,source,name):
             completed=folder/('idle-implemented-'+hashlib.sha256((name+'|'+task['id']).encode()).hexdigest()[:24])
             if completed.exists():
