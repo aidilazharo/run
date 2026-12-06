@@ -48,7 +48,7 @@ project_log_label(){
 allocate_outcome_log(){
   local prefix="$1" stamp out n=1
   [[ "$prefix" =~ ^(SUCCESS|ERROR)-[A-Z]+(-[A-Z]+)?(-v[0-9]+(\.[0-9]+){1,3}(\.[A-Z]{1,12})?)?$ ]] || return 1
-  stamp=$(LC_ALL=C TZ=Asia/Kuala_Lumpur date '+%-d.%-m.%y-%-I:%M%p') || return 1
+  stamp=$(LC_ALL=C date '+%-d.%-m.%y-%-I:%M%p') || return 1
   while (( n <= 1000 )); do
     out="$LOGROOT/$prefix-$stamp"
     if (( n > 1 )); then out="$out-$n"; fi
@@ -111,8 +111,14 @@ with open(sys.argv[1],'rb') as f:
     if published: print(published)
 ATGV_PUBLICATION
 ) || return 1
-  [[ -n "$version" ]] || return 0
-  save_success aiatech-assist "$version" 'Verified GitHub VSIX publication; regression status is independent' "$ACTIVE_OFFSET"
+  if [[ -n "$version" ]]; then
+    save_success aiatech-assist "$version" 'Verified GitHub VSIX publication; regression status is independent' "$ACTIVE_OFFSET"
+    return $?
+  fi
+  if tail -c "+$((ACTIVE_OFFSET+1))" -- "$LAUNCH_LOG" | grep -E 'REMOTE_RELEASE_VERIFIED: aidilazharo/aiatech-assist v[0-9]+\.[0-9]+\.[0-9]+' >/dev/null; then
+    version=$(project_log_version "$REPO") || version=unknown
+    save_success aiatech-assist "$version" 'Existing GitHub VSIX verified; no new publication claimed' "$ACTIVE_OFFSET"
+  fi
 }
 save_error(){
   local project="$1" phase="$2" code="$3" source="$4" offset="${5:-0}" out
@@ -197,7 +203,7 @@ try:
         project={'ATGV':'aiatech-assist','LIBRARY':'tech-stacks-skills','ATGV-SCHOOLDAY':'schoolday','SCHOOLDAY':'schoolday','ESPORTS':'esports','PHD':'phd','RUN':'run'}[label]
         if not re.fullmatch(r'Phase: [a-z][a-z-]{0,30}',header[1]) or not re.fullmatch(r'Exit: [1-9]\d{0,2}',header[2]) or not re.fullmatch(r'Source: (?:[a-f0-9]{40}|unknown)',header[3]): sys.exit(1)
         phase,code,source=header[1][7:],header[2][6:],header[3][8:]
-        stamp=dt.datetime.strptime(date,'%d.%m.%y-%I:%M%p').replace(tzinfo=dt.timezone(dt.timedelta(hours=8))).astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        stamp=dt.datetime.strptime(date,'%d.%m.%y-%I:%M%p').astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     if header!=['Repository: aidilazharo/'+project,'Phase: '+phase,'Exit: '+code,'Source: '+source]: sys.exit(1)
     repo='aidilazharo/'+project
     fingerprint=hashlib.sha256(('|'.join((repo,phase,code,source))).encode()).hexdigest()[:20]
@@ -527,6 +533,12 @@ finish(){
     if ! write_sectioned_log; then
       printf 'Could not write sectioned error log; individual error records retained.\n' >&2
     fi
+    if (( rc == 0 && ! SKIPPED && ${#SESSION_ERRORS[@]} == 0 )) && [[ "$LAUNCH_MODE" != --clean-logs ]]; then
+      if ! save_success run unknown "Launcher completed successfully; see per-project outcome for publication status" 0; then
+        printf 'Could not save successful run; private capture retained: %s\n' "$LAUNCH_LOG" >&2
+        return 1
+      fi
+    fi
     if (( HAVE_LOCK && ! SKIPPED )); then prune_success || true; fi
     rm -f -- "$LAUNCH_LOG" || true
     LAUNCH_LOG=''
@@ -629,7 +641,8 @@ trap 'unexpected_error "$?" "$LINENO"' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
-launch_log "Capturing diagnostics; only failures produce persistent logs."
+launch_log "Capturing diagnostics; retain success, verified no-change and failure outcomes."
+launch_log "SERVER_TIME: $(date '+%F %T %Z (%z)')"
 case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup|--cleanup-branches|--repair-logs) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
 [[ $# -le 1 ]] || fail 'Unexpected arguments.'
 for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
@@ -1407,44 +1420,8 @@ for obsolete in "$BASE/run.sh" "$BASE/server-runner.sh"; do
 done
 flock -u 7
 exec 7>&-
-# During 01:00–06:00 Malaysian time, unchanged published sources must reach the builder
-# until today's full regression suite has passed. Failed attempts do not count.
-# Weekend runs require a verified same-version VSIX publication even after the test cutoff.
-if [[ -z "$LAUNCH_MODE" ]]; then
-  released_pair="$BASE/.atgv-last-published-sources"
-  daily_marker="$BASE/.atgv-last-full-test-day"
-  [[ ! -L "$daily_marker" && ( ! -e "$daily_marker" || ( -f "$daily_marker" && -O "$daily_marker" ) ) ]] || fail 'Unsafe daily full-test checkpoint.'
-  weekend_marker="$BASE/.atgv-last-weekend-vsix-day"
-  [[ ! -L "$weekend_marker" && ( ! -e "$weekend_marker" || ( -f "$weekend_marker" && -O "$weekend_marker" ) ) ]] || fail 'Unsafe weekend VSIX checkpoint.'
-  local_clock=$(TZ=Asia/Kuala_Lumpur date '+%F %H %u') || fail 'Cannot determine Malaysian calendar date.'
-  read -r today hour weekday <<< "$local_clock"
-  [[ "$weekday" =~ ^[1-7]$ ]] || fail 'Invalid Malaysian weekday.'
-  [[ "$hour" =~ ^([01][0-9]|2[0-3])$ ]] || fail 'Invalid Malaysian clock.'
-  daily_done=0
-  if (( 10#$hour < 1 || 10#$hour >= 6 )) || [[ -f "$daily_marker" && "$(cat "$daily_marker")" == "$today" ]]; then
-    daily_done=1
-  fi
-  if [[ "$weekday" =~ ^[67]$ ]] && [[ ! -f "$weekend_marker" || "$(cat "$weekend_marker")" != "$today" ]]; then
-    daily_done=0
-  fi
-  [[ ! -L "$released_pair" && ( ! -e "$released_pair" || ( -f "$released_pair" && -O "$released_pair" ) ) ]] || fail 'Unsafe release checkpoint.'
-  if [[ -f "$released_pair" ]]; then
-    begin_stage tech-stacks-skills sync
-    lib_remote=$(auth_retry project_git ls-remote --exit-code https://github.com/aidilazharo/tech-stacks-skills.git refs/heads/main) || fail 'Cannot check library main; no build started.'
-    lib_revision=$(printf '%s\n' "$lib_remote" | awk '$2=="refs/heads/main" && NF==2 {print $1}')
-    [[ "$lib_revision" =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid library main revision.'
-    ACTIVE_SOURCE="$lib_revision"
-    if [[ "$(cat "$released_pair")" == "$revision $lib_revision" ]]; then
-      if (( daily_done )); then
-        launch_log 'ATGV Extension and Library: NO NEW CODE; daily regression not due and required weekend publication complete. No build or full tests started.'
-        run_other_projects run
-        FINAL_RECORDED=1
-        exit "$project_rc"
-      fi
-      launch_log "ATGV Extension and Library: unchanged sources; daily tests or weekend VSIX packaging still due for $today."
-    fi
-  fi
-fi
+# Always invoke the trusted builder. Only it can validate remote release assets,
+# exact source and checksums before deciding that no new build is needed.
 begin_stage aiatech-assist runner "$revision"
 # Explicit smoke/import tests are also subject to the same nightly boundary.
 if [[ "$LAUNCH_MODE" == --headless || "$LAUNCH_MODE" == --br-upload ]]; then
