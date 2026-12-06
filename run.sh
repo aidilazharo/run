@@ -339,8 +339,8 @@ for receipt in root.glob('*.log.json'):
     except (OSError,ValueError,AttributeError): continue
 PRUNE_SUCCESS
 }
-# Keep the ten newest persistent top-level logs, regardless of project or
-# success/failure type. Retry issue reporting before deleting old evidence.
+# Keep the ten newest non-queue logs. Structured errors and native build
+# evidence remain until explicit cleanup; never prune unreviewed failures.
 # Hold the launcher lock in the caller and both secondary locks here.
 prune_old_logs(){
   local issue_lock="$LAUNCH_HOME/.run-error-report.lock" release_lock="$BASE/.atgv-release.lock"
@@ -357,7 +357,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 logs = []
 for p in root.glob('*.log'):
-    if p.name.startswith('.'):
+    if p.name.startswith(('.', 'error-', 'build-atgv-release-')):
         continue
     try:
         st = p.lstat()
@@ -384,26 +384,32 @@ for _, _, p, dev, ino in sorted(logs)[:max(0, len(logs)-10)]:
 PRUNE_OLD_LOGS
   )
 }
-# Native ATGV repairs run inside the release builder. The central helper handles
-# other project/launcher failures only after priority release and reporting work.
+# Startup scans retained failures before ordinary synchronization/build work.
+# Fresh failures can still receive one guarded end-of-run repair.
 dispatch_codex_repairs(){
-  [[ ${#SESSION_ERRORS[@]} -gt 0 || -d "$BASE/.run-codex-state" ]] || return 0
-  case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full) ;; *) return 0 ;; esac
+  local phase="${1:-current}" rc=0
+  case "$LAUNCH_MODE" in ''|--test-projects|--run-projects|--build-full|--repair-logs) ;; *) return 0 ;; esac
+  if [[ "$phase" != startup ]]; then
+    [[ ${#SESSION_ERRORS[@]} -gt 0 || -d "$BASE/.run-codex-state" ]] || return 0
+  fi
   local checkout="$LAUNCH_HOME/run" helper="$LAUNCH_HOME/run/server-improve-run.py" launcher="$LAUNCH_HOME/run/run.sh" release_lock="$BASE/.atgv-release.lock" expected
-  [[ -d "$checkout" && ! -L "$checkout" && -O "$checkout" && -f "$helper" && ! -L "$helper" && -O "$helper" && -f "$launcher" && ! -L "$launcher" && -O "$launcher" ]] || { printf 'CODEX_DEFERRED: trusted central checkout missing.\n'; return 0; }
-  [[ "$(realpath -- "${BASH_SOURCE[0]}")" == "$launcher" ]] || return 0
+  [[ -d "$checkout" && ! -L "$checkout" && -O "$checkout" && -f "$helper" && ! -L "$helper" && -O "$helper" && -f "$launcher" && ! -L "$launcher" && -O "$launcher" ]] || { printf 'CODEX_DEFERRED: trusted central checkout missing.\n'; return 1; }
+  [[ "$(realpath -- "${BASH_SOURCE[0]}")" == "$launcher" ]] || return 1
   expected=$(git -C "$checkout" rev-parse HEAD:server-improve-run.py) || return 1
   [[ "$(git -C "$checkout" hash-object --no-filters -- "$helper")" == "$expected" ]] || { printf 'CODEX_DEFERRED: helper differs from committed source.\n'; return 1; }
   [[ ! -L "$release_lock" && ( ! -e "$release_lock" || ( -f "$release_lock" && -O "$release_lock" ) ) ]] || return 1
   (
     exec 7>>"$release_lock" || exit 1
-    flock -n 7 || exit 0
-    # Reconcile only previously verified fixes; this does not invoke Codex.
+    flock -n 7 || exit 2
     python3 "$helper" --reconcile "$launcher" || exit 1
-    if (( ${#SESSION_ERRORS[@]} > 0 )); then
+    if [[ "$phase" == startup ]]; then
+      python3 "$helper" --startup "$launcher" "$LOGROOT"
+    elif (( ${#SESSION_ERRORS[@]} > 0 )); then
       python3 "$helper" --dispatch "$launcher" "$LOGROOT" "${SESSION_ERRORS[@]}"
     fi
-  )
+  ) || rc=$?
+  if [[ "$phase" != startup && "$rc" == 75 ]]; then return 0; fi
+  return "$rc"
 }
 finish(){
   local rc="$1"
@@ -505,6 +511,7 @@ Usage: ~/run/run.sh [MODE] (or ~/run.sh)
   --br-upload     Local BR document import and chunking test
   --health-only   Server, repositories and test module health
   --issues        Retry pending per-project GitHub error reports
+  --repair-logs    Review retained error logs and attempt verified repairs only (no release)
   --cleanup-branches Delete verified merged remote maintenance branches; preserve unmerged work
   --cleanup       Consolidate positively identified ATGV files from parent home
   --check         Validate fetched scripts without running builds
@@ -525,7 +532,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 launch_log "Started mode: ${1:-scheduled}"
 launch_log "Capturing diagnostics; only failures produce persistent logs."
-case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup|--cleanup-branches) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
+case "${1:-}" in ''|--projects|--sync-projects|--run-projects|--test-projects|--update-modules|--clean-logs|--consolidate-logs|--check|--health-only|--build-full|--build-package|--headless|--br-upload|--issues|--cleanup|--cleanup-branches|--repair-logs) ;; *) usage >&2; fail 'Unsupported launcher mode.' ;; esac
 [[ $# -le 1 ]] || fail 'Unexpected arguments.'
 for tool in git flock mktemp chmod mv bash stat python3 date mkdir timeout find tail grep sed; do command -v "$tool" >/dev/null || fail "Missing command: $tool"; done
 export ATGV_SERVER_LOG_ROOT="$LOGROOT"
@@ -547,8 +554,8 @@ if ! flock -n 7; then
   launch_log 'Existing release build running; skipped.'
   exit 0
 fi
-# Normal runs retain at most ten persistent logs after issue reporting.
-# Explicit --clean-logs removes the entire log history.
+# Normal runs preserve queued error evidence; explicit --clean-logs removes logs.
+# Startup repair runs before ordinary project synchronization and builds.
 # Avoid removing other invocations' temporary startup captures.
 case "$LAUNCH_MODE" in
   --clean-logs)
@@ -564,15 +571,33 @@ case "$LAUNCH_MODE" in
     exit "$rc"
     ;;
   --consolidate-logs|--cleanup) ;;
-  *)
-    # Retry prior issues before applying the rolling retention limit.
-    report_pending_locked || true
-    # Only clean obsolete successful logs, as verified by their receipts.
-    prune_success || true
-    ;;
+  *) ;;
 esac
 flock -u 7
 exec 7>&-
+case "$LAUNCH_MODE" in
+  ''|--test-projects|--run-projects|--build-full|--repair-logs)
+    begin_stage run startup-repair
+    launch_log 'CODEX_STARTUP: study retained /root/logs errors before normal build work.'
+    startup_rc=0
+    dispatch_codex_repairs startup 2>&1 | log_stream || startup_rc=$?
+    if (( startup_rc == 75 )); then
+      launch_log 'Verified launcher correction pushed; next cron pull installs it before ordinary build work.'
+      FINAL_RECORDED=1
+      SKIPPED=1
+      exit 0
+    fi
+    if (( startup_rc != 0 )); then
+      launch_log 'WARNING: startup repair deferred; retained errors remain available for retry.'
+      if [[ "$LAUNCH_MODE" == --repair-logs ]]; then exit "$startup_rc"; fi
+    fi
+    ;;
+esac
+case "$LAUNCH_MODE" in
+  --consolidate-logs|--cleanup) ;;
+  *) report_pending_locked || true; prune_success || true ;;
+esac
+if [[ "$LAUNCH_MODE" == --repair-logs ]]; then FINAL_RECORDED=1; exit 0; fi
 prune_old_logs || launch_log 'WARNING: initial log retention incomplete.'
 begin_stage run launcher
 # Move only recognizable completed legacy logs and their receipts, never
@@ -975,6 +1000,40 @@ cd -- "$2"
 unset GITHUB_PAT GH_TOKEN GITHUB_TOKEN ATLASSIAN_API_TOKEN JIRA_API_TOKEN OPENAI_API_KEY CODEX_API_KEY GITHUB_USER_EMAIL ATLASSIAN_USER_EMAIL
 require(){ command -v "$1" >/dev/null || { echo "ERROR: $1 is required for $name tests." >&2; exit 1; }; }
 case "$name" in
+  aiatech-assist)
+    require node
+    require npm
+    require python3
+    node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
+    npm install --ignore-scripts --no-save --no-package-lock --no-audit --no-fund --prefer-offline
+    node scripts/generate-ui-theme.js --check
+    node --require ./test/local-network-only.js --test test/shared-ui-design-contract.test.js test/br-picker-loading.test.js
+    npm run test:audit
+    node scripts/verify-copilot-sdk.js
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_aiamalaysia_sync.py
+    node --test test/v398-reset-workspace-alias.test.js test/v398-startup-layout.test.js
+    ATGV_TEST_FAIL_FAST=1 npm run test:all
+    ;;
+  tech-stacks-skills)
+    require node
+    require npm
+    require python3
+    node scripts/validate-catalog.mjs
+    node scripts/validate-webview-libraries.mjs
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_aiamalaysia_sync.py
+    shopt -s nullglob
+    tests=(tests/*.test.mjs ai-harness/tests/*.test.mjs tech-stacks/nestjs/scaffold/test/static.test.mjs)
+    node --test "${tests[@]}"
+    for stack in react angular nestjs; do
+      (
+        cd "tech-stacks/$stack/scaffold"
+        npm ci --ignore-scripts --no-audit --no-fund
+        npm audit --omit=dev --audit-level=high
+        npm test
+        npm run build
+      )
+    done
+    ;;
   esports)
     require php
     require node
